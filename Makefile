@@ -2,7 +2,7 @@ CC     = gcc
 CFLAGS = -Wall -Wextra -O2 -std=c11
 INC    = -Iinclude -Ilib
 
-CORE = src/pager.c
+CORE = src/pager.c src/buffer_pool.c
 
 .PHONY: all clean test
 
