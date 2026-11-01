@@ -3,6 +3,7 @@
 #include <string.h>
 #include "pager.h"
 #include "buffer_pool.h"
+#include "storage.h"
 
 static int failures = 0;
 
@@ -93,10 +94,56 @@ static void test_buffer_pool(void) {
     remove("test_bp.db");
 }
 
+static void test_storage(void) {
+    remove("test_st.db");
+    pager *p = pager_open("test_st.db");
+    check(p != NULL, "st: pager opens");
+    buffer_pool *bp = bp_create(p, 8);
+    check(bp != NULL, "st: pool created");
+    storage *st = storage_open(p, bp);
+    check(st != NULL, "st: storage opened");
+    check(storage_doc_count(st) == 0, "st: empty at start");
+
+    doc_ptr p1 = storage_insert(st, "{\"name\": \"Ivan\", \"age\": 20}");
+    check(p1.page != 0 || storage_doc_count(st) == 1, "st: first insert ok");
+    check(storage_doc_count(st) == 1, "st: count is 1");
+
+    storage_insert(st, "{invalid json");
+    check(storage_doc_count(st) == 1, "st: invalid json rejected");
+
+    doc_ptr p3 = storage_insert(st, "{\"name\": \"Oleg\", \"age\": 15}");
+    check(storage_doc_count(st) == 2, "st: second insert ok");
+
+    char buf[4096];
+    int r = storage_get(st, storage_id_from_ptr(p1), buf, sizeof(buf));
+    check(r == 0, "st: get returns 0");
+    check(strcmp(buf, "{\"name\": \"Ivan\", \"age\": 20}") == 0, "st: roundtrip first doc");
+    r = storage_get(st, storage_id_from_ptr(p3), buf, sizeof(buf));
+    check(r == 0 && strcmp(buf, "{\"name\": \"Oleg\", \"age\": 15}") == 0, "st: roundtrip second doc");
+    r = storage_get(st, 9999, buf, sizeof(buf));
+    check(r == -1, "st: missing doc fails");
+
+    bp_destroy(bp);
+    pager_close(p);
+
+    p = pager_open("test_st.db");
+    bp = bp_create(p, 8);
+    st = storage_open(p, bp);
+    check(st != NULL, "st: reopen storage");
+    check(storage_doc_count(st) == 2, "st: count survives restart");
+    r = storage_get(st, storage_id_from_ptr(p1), buf, sizeof(buf));
+    check(r == 0 && strcmp(buf, "{\"name\": \"Ivan\", \"age\": 20}") == 0, "st: doc survives restart");
+
+    bp_destroy(bp);
+    pager_close(p);
+    remove("test_st.db");
+}
+
 int main(void) {
     printf("cdb tests\n");
     test_pager();
     test_buffer_pool();
+    test_storage();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;
