@@ -1,31 +1,25 @@
 #include "storage.h"
 #include "cJSON.h"
 
-#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#define FIRST_DOC_PAGE 1
+#define DOC_ID_SHIFT 16
 
-static doc_page_header *get_header(storage *st, page_id pg) {
-    uint8_t *raw = bp_fetch(st->bp, pg);
-    if (!raw) return NULL;
-    return (doc_page_header *)raw;
-}
-
-static void write_header(storage *st, page_id pg) {
-    bp_mark_dirty(st->bp, pg);
-}
-
-static doc_ptr id_to_ptr(doc_id id) {
-    doc_ptr p;
-    p.page = (page_id)(id / 512);
-    p.slot = (uint16_t)(id % 512);
-    return p;
+static page0_header *catalog(storage *st) {
+    return (page0_header *)bp_fetch(st->bp, 0);
 }
 
 doc_id storage_id_from_ptr(doc_ptr p) {
-    return (doc_id)p.page * 512 + p.slot;
+    return ((doc_id)p.page << DOC_ID_SHIFT) | p.slot;
+}
+
+doc_ptr storage_ptr_from_id(doc_id id) {
+    doc_ptr p;
+    p.page = id >> DOC_ID_SHIFT;
+    p.slot = (uint16_t)(id & 0xFFFF);
+    return p;
 }
 
 storage *storage_open(pager *pg, buffer_pool *bp) {
@@ -35,35 +29,37 @@ storage *storage_open(pager *pg, buffer_pool *bp) {
     st->pg = pg;
     st->bp = bp;
 
-    if (pg->page_count < 2) {
-        st->first_page = pager_alloc_page(pg);
-        st->last_page = st->first_page;
-        doc_page_header *h = get_header(st, st->first_page);
+    page0_header *cat = catalog(st);
+    if (!cat) {
+        free(st);
+        return NULL;
+    }
+    if (cat->first_doc_page == INVALID_PAGE) {
+        page_id p = pager_alloc_page(pg);
+        if (p == INVALID_PAGE) {
+            free(st);
+            return NULL;
+        }
+        doc_page_header *h = (doc_page_header *)bp_fetch(bp, p);
         if (!h) {
             free(st);
             return NULL;
         }
+        h->next_page = INVALID_PAGE;
         h->num_slots = 0;
         h->free_start = PAGE_SIZE;
-        write_header(st, st->first_page);
-    } else {
-        st->first_page = FIRST_DOC_PAGE;
-        st->last_page = pg->page_count - 1;
-    }
+        bp_mark_dirty(bp, p);
 
-    st->doc_count = 0;
-    for (page_id i = st->first_page; i <= st->last_page; i++) {
-        doc_page_header *h = get_header(st, i);
-        if (h) {
-            st->doc_count += h->num_slots;
-        }
+        cat = catalog(st);
+        cat->first_doc_page = p;
+        cat->last_doc_page = p;
+        cat->doc_count = 0;
+        bp_mark_dirty(bp, 0);
     }
     return st;
 }
 
 void storage_close(storage *st) {
-    if (!st) return;
-    bp_flush(st->bp);
     free(st);
 }
 
@@ -72,74 +68,141 @@ doc_ptr storage_insert(storage *st, const char *json) {
     if (!st || !json) return bad;
 
     cJSON *parsed = cJSON_Parse(json);
-    if (!parsed) {
-        return bad;
-    }
+    if (!parsed) return bad;
     cJSON_Delete(parsed);
 
-    size_t len = strlen(json);
-    if (len == 0) return bad;
+    size_t len = strlen(json) + 1;
+    if (len + sizeof(doc_page_header) + sizeof(doc_slot) > PAGE_SIZE) return bad;
 
-    page_id target = st->last_page;
-    doc_page_header *h = get_header(st, target);
+    page0_header *cat = catalog(st);
+    if (!cat) return bad;
+    page_id last = cat->last_doc_page;
+
+    doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, last);
     if (!h) return bad;
 
-    size_t used = (size_t)h->num_slots * SLOT_SIZE + (PAGE_SIZE - h->free_start);
-    if (used + len + 1 + SLOT_SIZE > PAGE_SIZE) {
-        page_id new_page = pager_alloc_page(st->pg);
-        if (new_page == INVALID_PAGE) return bad;
-        h = get_header(st, new_page);
-        if (!h) return bad;
+    size_t slots_end = sizeof(doc_page_header) + (size_t)h->num_slots * sizeof(doc_slot);
+    if (h->free_start < slots_end + len) {
+        page_id np = pager_alloc_page(st->pg);
+        if (np == INVALID_PAGE) return bad;
+
+        h = (doc_page_header *)bp_fetch(st->bp, last);
+        h->next_page = np;
+        bp_mark_dirty(st->bp, last);
+
+        last = np;
+        h = (doc_page_header *)bp_fetch(st->bp, np);
+        h->next_page = INVALID_PAGE;
         h->num_slots = 0;
         h->free_start = PAGE_SIZE;
-        write_header(st, new_page);
-        st->last_page = new_page;
-        target = new_page;
+        bp_mark_dirty(st->bp, np);
+
+        cat = catalog(st);
+        cat->last_doc_page = np;
+        bp_mark_dirty(st->bp, 0);
     }
 
-    h = get_header(st, target);
-    doc_slot *slots = (doc_slot *)(h + 1);
-    uint16_t slot_index = h->num_slots;
+    h = (doc_page_header *)bp_fetch(st->bp, last);
+    if (!h) return bad;
 
-    uint16_t doc_offset = (uint16_t)(h->free_start - len - 1);
-    h->free_start = doc_offset;
+    uint16_t slot = h->num_slots;
+    uint16_t off = (uint16_t)(h->free_start - len);
+    uint8_t *base = (uint8_t *)h;
+    memcpy(base + off, json, len);
 
-    uint8_t *raw = (uint8_t *)h;
-    memcpy(raw + doc_offset, json, len + 1);
+    doc_slot *slots = (doc_slot *)(base + sizeof(doc_page_header));
+    slots[slot].offset = off;
+    slots[slot].length = (uint16_t)len;
 
-    slots[slot_index].offset = doc_offset;
-    slots[slot_index].length = (uint16_t)(len + 1);
-
+    h->free_start = off;
     h->num_slots++;
-    write_header(st, target);
-    st->doc_count++;
-    st->total_inserts++;
+    bp_mark_dirty(st->bp, last);
 
-    doc_ptr result;
-    result.page = target;
-    result.slot = slot_index;
-    return result;
+    cat = catalog(st);
+    cat->doc_count++;
+    bp_mark_dirty(st->bp, 0);
+
+    doc_ptr r;
+    r.page = last;
+    r.slot = slot;
+    return r;
 }
 
 int storage_get(storage *st, doc_id id, char *out, size_t out_size) {
     if (!st || !out || out_size == 0) return -1;
-    doc_ptr p = id_to_ptr(id);
-    doc_page_header *h = get_header(st, p.page);
+    doc_ptr p = storage_ptr_from_id(id);
+    doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, p.page);
     if (!h || p.slot >= h->num_slots) return -1;
 
-    doc_slot *slots = (doc_slot *)(h + 1);
-    doc_slot *s = &slots[p.slot];
-    if (s->length == 0 || s->offset >= PAGE_SIZE) return -1;
+    doc_slot *slots = (doc_slot *)((uint8_t *)h + sizeof(doc_page_header));
+    doc_slot s = slots[p.slot];
+    if (s.length == 0 || s.offset >= PAGE_SIZE) return -1;
 
-    uint8_t *raw = (uint8_t *)h;
-    size_t copy_len = s->length;
+    size_t copy_len = s.length;
     if (copy_len > out_size - 1) copy_len = out_size - 1;
-    memcpy(out, raw + s->offset, copy_len);
+    memcpy(out, (uint8_t *)h + s.offset, copy_len);
     out[copy_len] = '\0';
     return 0;
 }
 
 uint32_t storage_doc_count(storage *st) {
     if (!st) return 0;
-    return st->doc_count;
+    page0_header *cat = catalog(st);
+    if (!cat) return 0;
+    return (uint32_t)cat->doc_count;
+}
+
+int storage_scan(storage *st, doc_visit cb, void *ctx) {
+    if (!st || !cb) return -1;
+    page0_header *cat = catalog(st);
+    if (!cat) return -1;
+    page_id page = cat->first_doc_page;
+    uint8_t copy[PAGE_SIZE];
+
+    while (page != INVALID_PAGE) {
+        doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, page);
+        if (!h) return -1;
+        memcpy(copy, h, PAGE_SIZE);
+        page_id next = ((doc_page_header *)copy)->next_page;
+        uint16_t count = ((doc_page_header *)copy)->num_slots;
+        doc_slot *slots = (doc_slot *)(copy + sizeof(doc_page_header));
+        for (uint16_t i = 0; i < count; i++) {
+            doc_slot s = slots[i];
+            if (s.length == 0 || s.offset >= PAGE_SIZE) continue;
+            if ((size_t)s.offset + s.length > PAGE_SIZE) continue;
+            char buf[PAGE_SIZE];
+            memcpy(buf, copy + s.offset, s.length);
+            buf[s.length - 1] = '\0';
+            doc_id id = storage_id_from_ptr((doc_ptr){page, i});
+            cb(id, buf, ctx);
+        }
+        page = next;
+    }
+    return 0;
+}
+
+page_id storage_index_root(storage *st) {
+    page0_header *cat = catalog(st);
+    if (!cat) return INVALID_PAGE;
+    return cat->index_root;
+}
+
+void storage_set_index_root(storage *st, page_id root) {
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    cat->index_root = root;
+    bp_mark_dirty(st->bp, 0);
+}
+
+bool storage_index_enabled(storage *st) {
+    page0_header *cat = catalog(st);
+    if (!cat) return false;
+    return cat->index_enabled != 0;
+}
+
+void storage_set_index_enabled(storage *st, bool on) {
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    cat->index_enabled = on ? 1 : 0;
+    bp_mark_dirty(st->bp, 0);
 }

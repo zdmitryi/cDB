@@ -75,7 +75,7 @@ void bp_destroy(buffer_pool *bp) {
 }
 
 uint8_t *bp_fetch(buffer_pool *bp, page_id num) {
-    if (!bp || num == INVALID_PAGE) return NULL;
+    if (!bp) return NULL;
     bp_frame *f = bp_find_frame(bp, num);
     if (f) {
         f->last_used = ++bp->clock;

@@ -176,15 +176,25 @@ pager *pager_open(const char *path) {
 
     if (file_size < PAGE_SIZE) {
         page0_header hdr;
+        memset(&hdr, 0, sizeof(hdr));
         hdr.magic = CDB_MAGIC;
         hdr.version = CDB_VERSION;
         hdr.page_size = PAGE_SIZE;
-        hdr.reserved = 0;
+        hdr.used_pages = 1;
+        hdr.first_doc_page = INVALID_PAGE;
+        hdr.last_doc_page = INVALID_PAGE;
+        hdr.index_root = INVALID_PAGE;
+        hdr.index_enabled = 0;
+        hdr.doc_count = 0;
         memcpy(p->base, &hdr, sizeof(hdr));
     } else {
         page0_header hdr;
         memcpy(&hdr, p->base, sizeof(hdr));
         if (hdr.magic != CDB_MAGIC || hdr.page_size != PAGE_SIZE) goto fail;
+        if (hdr.used_pages == 0 || hdr.used_pages > p->page_count) {
+            hdr.used_pages = 1;
+            memcpy(p->base, &hdr, sizeof(hdr));
+        }
     }
 
     p->page_count = (uint32_t)(p->file_size / PAGE_SIZE);
@@ -237,11 +247,14 @@ void pager_flush(pager *p) {
 }
 
 page_id pager_alloc_page(pager *p) {
-    if (!p) return INVALID_PAGE;
-    page_id id = p->page_count;
+    if (!p || !p->base) return INVALID_PAGE;
+    page0_header *hdr = (page0_header *)p->base;
+    page_id id = hdr->used_pages;
     size_t need = ((size_t)id + 1) * PAGE_SIZE;
     if (pager_ensure_size(p, need) < 0) return INVALID_PAGE;
+    hdr = (page0_header *)p->base;
     memset(p->base + (size_t)id * PAGE_SIZE, 0, PAGE_SIZE);
+    hdr->used_pages = id + 1;
     return id;
 }
 

@@ -10,7 +10,12 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t page_size;
-    uint32_t reserved;
+    uint32_t used_pages;
+    uint32_t first_doc_page;
+    uint32_t last_doc_page;
+    uint32_t index_root;
+    uint32_t index_enabled;
+    uint64_t doc_count;
 } page0_header;
 
 typedef struct sys_handle sys_handle;
