@@ -4,6 +4,8 @@
 #include "pager.h"
 #include "buffer_pool.h"
 #include "storage.h"
+#include "btree.h"
+#include "executor.h"
 
 static int failures = 0;
 
@@ -42,7 +44,8 @@ static void test_pager(void) {
 
     uint32_t before = p->page_count;
     page_id id = pager_alloc_page(p);
-    check(id >= before, "alloc returns sequential page id");
+    check(id == 1, "alloc returns first free page");
+    check(id < before, "alloc id fits capacity");
     check(id != INVALID_PAGE, "alloc succeeds");
     uint8_t *fresh = pager_get_page(p, id);
     int zeroed = 1;
@@ -139,11 +142,133 @@ static void test_storage(void) {
     remove("test_st.db");
 }
 
+static void test_btree(void) {
+    remove("test_bt.db");
+    pager *p = pager_open("test_bt.db");
+    check(p != NULL, "bt: pager opens");
+    buffer_pool *bp = bp_create(p, 64);
+    check(bp != NULL, "bt: pool created");
+    btree bt;
+    btree_init(&bt, p, bp);
+    check(bt.root == INVALID_PAGE, "bt: empty root");
+
+    int r = btree_insert(&bt, 10, 100);
+    check(r == 0, "bt: insert first");
+    check(bt.root != INVALID_PAGE, "bt: root created");
+
+    doc_id out[64];
+    uint32_t found = 0;
+    r = btree_search(&bt, 10, out, 64, &found);
+    check(r == 0 && found == 1 && out[0] == 100, "bt: search finds doc");
+
+    for (int k = 0; k < 5; k++) {
+        btree_insert(&bt, 10, (doc_id)(1000 + k));
+    }
+    btree_search(&bt, 10, out, 64, &found);
+    check(found == 6, "bt: duplicates accumulate");
+
+    int inserted = 0;
+    for (int k = 0; k < 500; k++) {
+        int64_t key = (int64_t)(k * 7 + 100);
+        if (btree_insert(&bt, key, (doc_id)(k + 1)) == 0) inserted++;
+    }
+    check(inserted == 500, "bt: 500 inserts succeed");
+    check(bt.height > 1, "bt: tree grew height");
+
+    r = btree_search(&bt, 100, out, 64, &found);
+    check(r == 0 && found == 1 && out[0] == 1, "bt: search min key");
+    r = btree_search(&bt, 100 + 7 * 499, out, 64, &found);
+    check(r == 0 && found == 1 && out[0] == 500, "bt: search max key");
+    r = btree_search(&bt, 123456, out, 64, &found);
+    check(r == 0 && found == 0, "bt: absent key finds nothing");
+
+    int ok = 1;
+    for (int k = 0; k < 500; k++) {
+        int64_t key = (int64_t)(k * 7 + 100);
+        r = btree_search(&bt, key, out, 64, &found);
+        if (r != 0 || found != 1 || out[0] != (doc_id)(k + 1)) {
+            ok = 0;
+            break;
+        }
+    }
+    check(ok, "bt: all 500 keys searchable");
+
+    page_id saved_root = bt.root;
+    bp_destroy(bp);
+    pager_close(p);
+
+    p = pager_open("test_bt.db");
+    bp = bp_create(p, 64);
+    btree bt2;
+    btree_init(&bt2, p, bp);
+    bt2.root = saved_root;
+    int ok2 = 1;
+    for (int k = 0; k < 500; k++) {
+        int64_t key = (int64_t)(k * 7 + 100);
+        r = btree_search(&bt2, key, out, 64, &found);
+        if (r != 0 || found != 1 || out[0] != (doc_id)(k + 1)) {
+            ok2 = 0;
+            break;
+        }
+    }
+    check(ok2, "bt: all keys searchable after restart");
+    r = btree_search(&bt2, 10, out, 64, &found);
+    check(r == 0 && found == 6, "bt: duplicates survive restart");
+
+    bp_destroy(bp);
+    pager_close(p);
+    remove("test_bt.db");
+}
+
+static void test_db(void) {
+    remove("test_db.db");
+    char err[128];
+    db *d = db_open("test_db.db", 8);
+    check(d != NULL, "db: opens");
+
+    doc_id a = db_insert(d, "{\"name\": \"Ivan\", \"age\": 20}", err, sizeof(err));
+    check(a != 0, "db: insert ivan");
+    doc_id b = db_insert(d, "{\"name\": \"Oleg\", \"age\": 15}", err, sizeof(err));
+    check(b != 0, "db: insert oleg");
+    doc_id c = db_insert(d, "{\"name\": \"Anna\", \"age\": 25}", err, sizeof(err));
+    check(c != 0, "db: insert anna");
+    check(db_insert(d, "not json", err, sizeof(err)) == 0, "db: invalid json rejected");
+
+    query_result r;
+    db_query(d, "age", ">", "18", false, false, &r);
+    check(r.matched == 2 && r.used_index, "db: index range finds 2");
+    db_query(d, "age", ">", "18", true, false, &r);
+    check(r.matched == 2 && !r.used_index, "db: full scan range finds 2");
+    db_query(d, "name", "=", "Ivan", false, false, &r);
+    check(r.matched == 1 && !r.used_index, "db: string scan finds 1");
+    db_query(d, "age", "=", "15", false, false, &r);
+    check(r.matched == 1 && r.used_index, "db: index equality finds 1");
+    db_query(d, "age", "<=", "20", false, false, &r);
+    check(r.matched == 2 && r.used_index, "db: index <= finds 2");
+    db_query(d, "age", "!=", "20", false, false, &r);
+    check(r.matched == 2 && !r.used_index, "db: != falls back to scan");
+
+    db_close(d);
+
+    d = db_open("test_db.db", 8);
+    check(d != NULL, "db: reopen");
+    check(storage_doc_count(d->st) == 3, "db: count persists");
+    db_query(d, "age", ">=", "20", false, false, &r);
+    check(r.matched == 2 && r.used_index, "db: index persists after restart");
+    db_query(d, "name", "=", "Oleg", false, false, &r);
+    check(r.matched == 1, "db: scan persists after restart");
+    db_close(d);
+    remove("test_db.db");
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
     test_pager();
     test_buffer_pool();
     test_storage();
+    test_btree();
+    test_db();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;
