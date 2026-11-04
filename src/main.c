@@ -22,17 +22,21 @@ static void print_usage(const char *prog) {
 static void cmd_help(void) {
     printf("commands:\n");
     printf("  insert {\"name\": \"Ivan\", \"age\": 20}\n");
+    printf("  create index <field>\n");
     printf("  find age > 18\n");
     printf("  find name = Ivan\n");
     printf("  find all\n");
+    printf("  delete <id>\n");
+    printf("  update <id> {\"name\": \"Ivan\", \"age\": 21}\n");
+    printf("  vacuum\n");
     printf("  stats\n");
     printf("  flush\n");
     printf("  exit\n");
 }
 
 static void cmd_stats(db *d) {
-    printf("documents: %u\n", storage_doc_count(d->st));
-    printf("index: %s\n", d->has_index ? "age (btree)" : "none");
+    printf("documents: %u total, %u live\n", storage_doc_count(d->st), db_live_count(d));
+    printf("index: %s\n", d->has_index ? d->indexed_field : "none");
     printf("buffer pool: %u pages, hits %llu, misses %llu, evictions %llu\n",
            d->bp->capacity,
            (unsigned long long)d->bp->hits,
@@ -83,6 +87,7 @@ static void run_bench(void) {
         printf("cannot create bench.db\n");
         return;
     }
+    db_create_index(d, "age");
 
     double t0 = db_now_ms();
     for (int i = 0; i < N; i++) {
@@ -199,6 +204,47 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd, "flush")) {
             bp_flush(d->bp);
             printf("flushed\n");
+        } else if (!strcmp(cmd, "vacuum") || !strcmp(cmd, "compact")) {
+            uint32_t before = pager_used_pages(d->pg);
+            db *nd = db_vacuum(d, 64);
+            if (!nd) {
+                printf("vacuum failed\n");
+            } else {
+                d = nd;
+                printf("vacuum done: %u pages -> %u pages\n", before, pager_used_pages(d->pg));
+            }
+        } else if (!strncmp(cmd, "create index", 12) &&
+                   (cmd[12] == ' ' || cmd[12] == '\t')) {
+            char *field = trim(cmd + 12);
+            if (!*field) {
+                printf("usage: create index <field>\n");
+            } else {
+                db_create_index(d, field);
+                printf("index created on %s\n", d->indexed_field);
+            }
+        } else if (!strncmp(cmd, "delete", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
+            char *rest = trim(cmd + 6);
+            char *idstr = strtok(rest, " \t");
+            if (!idstr) {
+                printf("usage: delete <id>\n");
+            } else {
+                doc_id id = (doc_id)strtoul(idstr, NULL, 10);
+                if (db_delete(d, id) == 0) printf("deleted %u\n", id);
+                else printf("document %u not found\n", id);
+            }
+        } else if (!strncmp(cmd, "update", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
+            char *rest = trim(cmd + 6);
+            char *idstr = strtok(rest, " \t");
+            char *json = strtok(NULL, "");
+            if (!idstr || !json) {
+                printf("usage: update <id> <json>\n");
+            } else {
+                doc_id id = (doc_id)strtoul(idstr, NULL, 10);
+                char err[128];
+                doc_id nid = db_update(d, id, trim(json), err, sizeof(err));
+                if (nid == 0) printf("error: %s\n", err);
+                else printf("updated %u -> %u\n", id, nid);
+            }
         } else if (!strncmp(cmd, "insert", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
             char *json = trim(cmd + 6);
             char err[128];

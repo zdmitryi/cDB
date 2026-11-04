@@ -11,6 +11,7 @@ typedef struct {
     storage *st;
     btree idx;
     bool has_index;
+    char indexed_field[32];
 } db;
 
 typedef struct {
@@ -25,6 +26,11 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len);
 int db_query(db *d, const char *field, const char *op, const char *value,
              bool force_scan, bool print, query_result *res);
 int db_query_all(db *d, bool print, query_result *res);
+int db_create_index(db *d, const char *field);
+int db_delete(db *d, doc_id id);
+doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len);
+db *db_vacuum(db *d, uint32_t cache_pages);
+uint32_t db_live_count(db *d);
 double db_now_ms(void);
 
 #endif

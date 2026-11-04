@@ -16,6 +16,7 @@ typedef struct {
     uint32_t index_root;
     uint32_t index_enabled;
     uint64_t doc_count;
+    char indexed_field[32];
 } page0_header;
 
 typedef struct sys_handle sys_handle;
@@ -36,5 +37,6 @@ void pager_close(pager *p);
 uint8_t *pager_get_page(pager *p, page_id num);
 void pager_flush(pager *p);
 page_id pager_alloc_page(pager *p);
+uint32_t pager_used_pages(pager *p);
 
 #endif

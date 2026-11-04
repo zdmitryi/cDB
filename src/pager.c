@@ -186,6 +186,7 @@ pager *pager_open(const char *path) {
         hdr.index_root = INVALID_PAGE;
         hdr.index_enabled = 0;
         hdr.doc_count = 0;
+        hdr.indexed_field[0] = '\0';
         memcpy(p->base, &hdr, sizeof(hdr));
     } else {
         page0_header hdr;
@@ -246,8 +247,7 @@ void pager_flush(pager *p) {
     p->flushes++;
 }
 
-page_id pager_alloc_page(pager *p) {
-    if (!p || !p->base) return INVALID_PAGE;
+page_id pager_alloc_page(pager *p) {    if (!p || !p->base) return INVALID_PAGE;
     page0_header *hdr = (page0_header *)p->base;
     page_id id = hdr->used_pages;
     size_t need = ((size_t)id + 1) * PAGE_SIZE;
@@ -256,6 +256,11 @@ page_id pager_alloc_page(pager *p) {
     memset(p->base + (size_t)id * PAGE_SIZE, 0, PAGE_SIZE);
     hdr->used_pages = id + 1;
     return id;
+}
+
+uint32_t pager_used_pages(pager *p) {
+    if (!p || !p->base) return 0;
+    return ((page0_header *)p->base)->used_pages;
 }
 
 void pager_close(pager *p) {

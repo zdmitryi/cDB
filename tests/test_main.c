@@ -261,6 +261,106 @@ static void test_db(void) {
     remove("test_db.db");
 }
 
+static void test_dynamic_index(void) {
+    remove("test_dyn.db");
+    db *d = db_open("test_dyn.db", 8);
+    check(d != NULL, "dyn: opens");
+    check(db_create_index(d, "weight") == 0, "dyn: create index weight");
+
+    char err[128];
+    check(db_insert(d, "{\"name\": \"a\", \"weight\": 80}", err, sizeof(err)) != 0, "dyn: insert a");
+    check(db_insert(d, "{\"name\": \"b\", \"weight\": 60}", err, sizeof(err)) != 0, "dyn: insert b");
+
+    query_result r;
+    db_query(d, "weight", ">", "70", false, false, &r);
+    check(r.matched == 1 && r.used_index, "dyn: weight uses index");
+    db_query(d, "weight", "<", "70", false, false, &r);
+    check(r.matched == 1 && r.used_index, "dyn: weight lower uses index");
+    db_query(d, "age", ">", "0", false, false, &r);
+    check(r.matched == 0 && !r.used_index, "dyn: unknown field uses scan");
+
+    db_close(d);
+    d = db_open("test_dyn.db", 8);
+    check(d != NULL && strcmp(d->indexed_field, "weight") == 0, "dyn: field persists");
+    db_query(d, "weight", ">", "70", false, false, &r);
+    check(r.matched == 1 && r.used_index, "dyn: index persists");
+    db_close(d);
+    remove("test_dyn.db");
+}
+
+static void test_delete_update(void) {
+    remove("test_du.db");
+    db *d = db_open("test_du.db", 8);
+    check(d != NULL, "du: opens");
+    db_create_index(d, "age");
+
+    char err[128];
+    doc_id a = db_insert(d, "{\"name\": \"Ivan\", \"age\": 20}", err, sizeof(err));
+    doc_id b = db_insert(d, "{\"name\": \"Oleg\", \"age\": 15}", err, sizeof(err));
+    doc_id c = db_insert(d, "{\"name\": \"Anna\", \"age\": 25}", err, sizeof(err));
+    check(a != 0 && b != 0 && c != 0, "du: three inserts");
+
+    check(db_delete(d, b) == 0, "du: delete oleg");
+    check(db_delete(d, b) == -1, "du: double delete fails");
+
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "du: deleted hidden from scan");
+    db_query(d, "age", ">", "10", false, false, &r);
+    check(r.matched == 2 && r.used_index, "du: deleted hidden from index");
+
+    doc_id nb = db_update(d, a, "{\"name\": \"Ivan\", \"age\": 30}", err, sizeof(err));
+    check(nb != 0 && nb != a, "du: update writes new version");
+    db_query(d, "age", ">", "28", false, false, &r);
+    check(r.matched == 1 && r.used_index, "du: update visible through index");
+    db_query(d, "age", "=", "20", false, false, &r);
+    check(r.matched == 0, "du: old version hidden");
+    check(db_update(d, 999999, "{\"age\": 1}", err, sizeof(err)) == 0, "du: update missing fails");
+    check(db_live_count(d) == 2, "du: live count is 2");
+
+    db_close(d);
+    d = db_open("test_du.db", 8);
+    db_query(d, "age", ">", "28", false, false, &r);
+    check(r.matched == 1, "du: update survives restart");
+    db_close(d);
+    remove("test_du.db");
+}
+
+static void test_vacuum(void) {
+    remove("test_vac.db");
+    db *d = db_open("test_vac.db", 8);
+    check(d != NULL, "vac: opens");
+    db_create_index(d, "age");
+
+    char err[128];
+    doc_id a = db_insert(d, "{\"name\": \"Ivan\", \"age\": 20}", err, sizeof(err));
+    doc_id b = db_insert(d, "{\"name\": \"Oleg\", \"age\": 15}", err, sizeof(err));
+    check(db_insert(d, "{\"name\": \"Anna\", \"age\": 25}", err, sizeof(err)) != 0, "vac: inserts");
+    db_delete(d, b);
+    db_update(d, a, "{\"name\": \"Ivan\", \"age\": 30}", err, sizeof(err));
+
+    uint32_t before = pager_used_pages(d->pg);
+    d = db_vacuum(d, 8);
+    check(d != NULL, "vac: vacuum succeeds");
+    if (!d) return;
+    check(db_live_count(d) == 2, "vac: only live docs remain");
+    check(pager_used_pages(d->pg) <= before, "vac: file does not grow");
+
+    query_result r;
+    db_query(d, "age", ">", "10", false, false, &r);
+    check(r.matched == 2 && r.used_index, "vac: index rebuilt");
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "vac: scan sees live docs");
+
+    db_close(d);
+    d = db_open("test_vac.db", 8);
+    check(d != NULL && db_live_count(d) == 2, "vac: survives restart");
+    db_query(d, "age", ">", "28", false, false, &r);
+    check(r.matched == 1 && r.used_index, "vac: index works after restart");
+    db_close(d);
+    remove("test_vac.db");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -269,6 +369,9 @@ int main(void) {
     test_storage();
     test_btree();
     test_db();
+    test_dynamic_index();
+    test_delete_update();
+    test_vacuum();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

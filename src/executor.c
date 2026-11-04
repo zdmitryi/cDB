@@ -55,7 +55,8 @@ db *db_open(const char *path, uint32_t cache_pages) {
     }
     btree_init(&d->idx, d->pg, d->bp);
     d->idx.root = storage_index_root(d->st);
-    d->has_index = storage_index_enabled(d->st);
+    storage_get_indexed_field(d->st, d->indexed_field, sizeof(d->indexed_field));
+    d->has_index = storage_index_enabled(d->st) && d->indexed_field[0] != '\0';
     return d;
 }
 
@@ -87,13 +88,29 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     }
     doc_id id = storage_id_from_ptr(dp);
 
-    cJSON *age = cJSON_GetObjectItemCaseSensitive(root, "age");
-    if (cJSON_IsNumber(age)) {
-        int64_t key = (int64_t)age->valuedouble;
-        if (btree_insert(&d->idx, key, id) == 0) {
-            d->has_index = true;
-            storage_set_index_root(d->st, d->idx.root);
-            storage_set_index_enabled(d->st, true);
+    if (d->indexed_field[0] == '\0') {
+        cJSON *child = root->child;
+        while (child) {
+            if (cJSON_IsNumber(child) && child->string && child->string[0]) {
+                snprintf(d->indexed_field, sizeof(d->indexed_field), "%s", child->string);
+                storage_set_indexed_field(d->st, d->indexed_field);
+                d->has_index = true;
+                storage_set_index_enabled(d->st, true);
+                break;
+            }
+            child = child->next;
+        }
+    }
+
+    if (d->indexed_field[0] != '\0') {
+        cJSON *value = cJSON_GetObjectItemCaseSensitive(root, d->indexed_field);
+        if (cJSON_IsNumber(value)) {
+            int64_t key = (int64_t)value->valuedouble;
+            if (btree_insert(&d->idx, key, id) == 0) {
+                d->has_index = true;
+                storage_set_index_root(d->st, d->idx.root);
+                storage_set_index_enabled(d->st, true);
+            }
         }
     }
 
@@ -190,7 +207,8 @@ int db_query(db *d, const char *field, const char *op, const char *value,
 
     int64_t v = 0;
     bool numeric = parse_int64(value, &v);
-    bool indexed = d->has_index && strcmp(field, "age") == 0 && numeric &&
+    bool indexed = d->has_index && d->indexed_field[0] != '\0' &&
+                   strcmp(field, d->indexed_field) == 0 && numeric &&
                    strcmp(op, "!=") != 0 && strcmp(op, "<>") != 0;
 
     if (indexed && !force_scan) {
@@ -242,4 +260,117 @@ int db_query_all(db *d, bool print, query_result *res) {
     ctx.print = print;
     ctx.res = res;
     return storage_scan(d->st, all_cb, &ctx);
+}
+
+typedef struct {
+    db *d;
+    const char *field;
+    uint32_t indexed;
+} index_build_ctx;
+
+static void index_build_cb(doc_id id, const char *json, void *ctx) {
+    index_build_ctx *c = (index_build_ctx *)ctx;
+    cJSON *doc = cJSON_Parse(json);
+    if (!doc) return;
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(doc, c->field);
+    if (cJSON_IsNumber(item)) {
+        if (btree_insert(&c->d->idx, (int64_t)item->valuedouble, id) == 0) {
+            c->indexed++;
+        }
+    }
+    cJSON_Delete(doc);
+}
+
+int db_create_index(db *d, const char *field) {
+    if (!d || !field || !*field) return -1;
+    snprintf(d->indexed_field, sizeof(d->indexed_field), "%s", field);
+    storage_set_indexed_field(d->st, d->indexed_field);
+
+    btree_init(&d->idx, d->pg, d->bp);
+    storage_set_index_root(d->st, INVALID_PAGE);
+    d->has_index = true;
+    storage_set_index_enabled(d->st, true);
+
+    index_build_ctx ctx;
+    ctx.d = d;
+    ctx.field = d->indexed_field;
+    ctx.indexed = 0;
+    storage_scan(d->st, index_build_cb, &ctx);
+
+    storage_set_index_root(d->st, d->idx.root);
+    return 0;
+}
+
+int db_delete(db *d, doc_id id) {
+    if (!d) return -1;
+    return storage_delete(d->st, id);
+}
+
+doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) {
+    if (err && err_len) err[0] = '\0';
+    if (!d || !json) {
+        if (err && err_len) snprintf(err, err_len, "no database");
+        return 0;
+    }
+    if (storage_is_deleted(d->st, id) != 0) {
+        if (err && err_len) snprintf(err, err_len, "document not found");
+        return 0;
+    }
+    if (storage_delete(d->st, id) != 0) {
+        if (err && err_len) snprintf(err, err_len, "delete failed");
+        return 0;
+    }
+    return db_insert(d, json, err, err_len);
+}
+
+typedef struct {
+    db *target;
+    uint32_t copied;
+} vacuum_ctx;
+
+static void vacuum_cb(doc_id id, const char *json, void *ctx) {
+    (void)id;
+    vacuum_ctx *c = (vacuum_ctx *)ctx;
+    char err[128];
+    if (db_insert(c->target, json, err, sizeof(err)) != 0) {
+        c->copied++;
+    }
+}
+
+db *db_vacuum(db *d, uint32_t cache_pages) {
+    if (!d) return NULL;
+    char path[512];
+    snprintf(path, sizeof(path), "%s", d->pg->path);
+    char tmp[560];
+    snprintf(tmp, sizeof(tmp), "%s.vacuum", path);
+    remove(tmp);
+
+    db *nd = db_open(tmp, cache_pages);
+    if (!nd) return d;
+
+    if (d->indexed_field[0] != '\0') {
+        snprintf(nd->indexed_field, sizeof(nd->indexed_field), "%s", d->indexed_field);
+        storage_set_indexed_field(nd->st, nd->indexed_field);
+        storage_set_index_enabled(nd->st, true);
+        nd->has_index = true;
+    }
+
+    vacuum_ctx ctx;
+    ctx.target = nd;
+    ctx.copied = 0;
+    storage_scan(d->st, vacuum_cb, &ctx);
+
+    db_close(nd);
+    db_close(d);
+
+    remove(path);
+    if (rename(tmp, path) != 0) {
+        return db_open(tmp, cache_pages);
+    }
+    return db_open(path, cache_pages);
+}
+
+uint32_t db_live_count(db *d) {
+    if (!d) return 0;
+    return storage_live_count(d->st);
 }

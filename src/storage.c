@@ -113,6 +113,8 @@ doc_ptr storage_insert(storage *st, const char *json) {
     doc_slot *slots = (doc_slot *)(base + sizeof(doc_page_header));
     slots[slot].offset = off;
     slots[slot].length = (uint16_t)len;
+    slots[slot].is_deleted = 0;
+    slots[slot].pad = 0;
 
     h->free_start = off;
     h->num_slots++;
@@ -137,6 +139,7 @@ int storage_get(storage *st, doc_id id, char *out, size_t out_size) {
     doc_slot *slots = (doc_slot *)((uint8_t *)h + sizeof(doc_page_header));
     doc_slot s = slots[p.slot];
     if (s.length == 0 || s.offset >= PAGE_SIZE) return -1;
+    if (s.is_deleted) return -1;
 
     size_t copy_len = s.length;
     if (copy_len > out_size - 1) copy_len = out_size - 1;
@@ -150,6 +153,71 @@ uint32_t storage_doc_count(storage *st) {
     page0_header *cat = catalog(st);
     if (!cat) return 0;
     return (uint32_t)cat->doc_count;
+}
+
+int storage_delete(storage *st, doc_id id) {
+    if (!st) return -1;
+    doc_ptr p = storage_ptr_from_id(id);
+    doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, p.page);
+    if (!h || p.slot >= h->num_slots) return -1;
+    doc_slot *slots = (doc_slot *)((uint8_t *)h + sizeof(doc_page_header));
+    if (slots[p.slot].is_deleted) return -1;
+    if (slots[p.slot].length == 0 || slots[p.slot].offset >= PAGE_SIZE) return -1;
+    slots[p.slot].is_deleted = 1;
+    bp_mark_dirty(st->bp, p.page);
+    return 0;
+}
+
+int storage_is_deleted(storage *st, doc_id id) {
+    if (!st) return -1;
+    doc_ptr p = storage_ptr_from_id(id);
+    doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, p.page);
+    if (!h || p.slot >= h->num_slots) return -1;
+    doc_slot *slots = (doc_slot *)((uint8_t *)h + sizeof(doc_page_header));
+    return slots[p.slot].is_deleted ? 1 : 0;
+}
+
+uint32_t storage_live_count(storage *st) {
+    if (!st) return 0;
+    page0_header *cat = catalog(st);
+    if (!cat) return 0;
+    page_id page = cat->first_doc_page;
+    uint32_t live = 0;
+    while (page != INVALID_PAGE) {
+        doc_page_header *h = (doc_page_header *)bp_fetch(st->bp, page);
+        if (!h) break;
+        page_id next = h->next_page;
+        uint16_t count = h->num_slots;
+        doc_slot *slots = (doc_slot *)((uint8_t *)h + sizeof(doc_page_header));
+        for (uint16_t i = 0; i < count; i++) {
+            if (!slots[i].is_deleted) live++;
+        }
+        page = next;
+    }
+    return live;
+}
+
+void storage_get_indexed_field(storage *st, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!st) return;
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    size_t n = strnlen(cat->indexed_field, sizeof(cat->indexed_field));
+    if (n >= out_size) n = out_size - 1;
+    memcpy(out, cat->indexed_field, n);
+    out[n] = '\0';
+}
+
+void storage_set_indexed_field(storage *st, const char *field) {
+    if (!st || !field) return;
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    memset(cat->indexed_field, 0, sizeof(cat->indexed_field));
+    size_t n = strlen(field);
+    if (n >= sizeof(cat->indexed_field)) n = sizeof(cat->indexed_field) - 1;
+    memcpy(cat->indexed_field, field, n);
+    bp_mark_dirty(st->bp, 0);
 }
 
 int storage_scan(storage *st, doc_visit cb, void *ctx) {
@@ -168,6 +236,7 @@ int storage_scan(storage *st, doc_visit cb, void *ctx) {
         doc_slot *slots = (doc_slot *)(copy + sizeof(doc_page_header));
         for (uint16_t i = 0; i < count; i++) {
             doc_slot s = slots[i];
+            if (s.is_deleted) continue;
             if (s.length == 0 || s.offset >= PAGE_SIZE) continue;
             if ((size_t)s.offset + s.length > PAGE_SIZE) continue;
             char buf[PAGE_SIZE];
