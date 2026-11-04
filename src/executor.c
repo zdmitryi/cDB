@@ -6,6 +6,8 @@
 #include <string.h>
 #include <stdint.h>
 
+static cJSON *resolve_path(cJSON *root, const char *path);
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -103,7 +105,7 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     }
 
     if (d->indexed_field[0] != '\0') {
-        cJSON *value = cJSON_GetObjectItemCaseSensitive(root, d->indexed_field);
+        cJSON *value = resolve_path(root, d->indexed_field);
         if (cJSON_IsNumber(value)) {
             int64_t key = (int64_t)value->valuedouble;
             if (btree_insert(&d->idx, key, id) == 0) {
@@ -127,8 +129,36 @@ typedef struct {
     query_result *res;
 } scan_ctx;
 
+static cJSON *resolve_path(cJSON *root, const char *path) {
+    if (!root || !path || !*path) return NULL;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", path);
+    cJSON *cur = root;
+    char *part = strtok(buf, ".");
+    while (part && cur) {
+        cur = cJSON_GetObjectItemCaseSensitive(cur, part);
+        if (!cur) return NULL;
+        part = strtok(NULL, ".");
+    }
+    return cur;
+}
+
 static bool eval_item(cJSON *item, const char *op, const char *value) {
     if (!item) return false;
+    if (cJSON_IsBool(item)) {
+        bool v = cJSON_IsTrue(item);
+        if (!strcmp(op, "=") || !strcmp(op, "==")) {
+            if (!strcmp(value, "true")) return v;
+            if (!strcmp(value, "false")) return !v;
+            return false;
+        }
+        if (!strcmp(op, "!=") || !strcmp(op, "<>")) {
+            if (!strcmp(value, "true")) return !v;
+            if (!strcmp(value, "false")) return v;
+            return false;
+        }
+        return false;
+    }
     if (cJSON_IsNumber(item)) {
         char *end = NULL;
         double q = strtod(value, &end);
@@ -144,6 +174,7 @@ static bool eval_item(cJSON *item, const char *op, const char *value) {
     }
     if (cJSON_IsString(item)) {
         const char *s = item->valuestring;
+        if (!strcmp(op, "LIKE")) return strstr(s, value) != NULL;
         if (!strcmp(op, "=") || !strcmp(op, "==")) return strcmp(s, value) == 0;
         if (!strcmp(op, "!=")) return strcmp(s, value) != 0;
         if (!strcmp(op, ">")) return strcmp(s, value) > 0;
@@ -159,7 +190,7 @@ static void scan_cb(doc_id id, const char *json, void *ctx) {
     c->res->scanned++;
     cJSON *doc = cJSON_Parse(json);
     if (!doc) return;
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(doc, c->field);
+    cJSON *item = resolve_path(doc, c->field);
     if (eval_item(item, c->op, c->value)) {
         c->res->matched++;
         if (c->print) printf("[%u] %s\n", id, json);
@@ -174,7 +205,7 @@ static void index_cb(doc_id id, void *ctx) {
     if (storage_get(c->d->st, id, buf, sizeof(buf)) != 0) return;
     cJSON *doc = cJSON_Parse(buf);
     if (!doc) return;
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(doc, c->field);
+    cJSON *item = resolve_path(doc, c->field);
     bool ok = eval_item(item, c->op, c->value);
     if (ok) {
         c->res->matched++;
@@ -209,7 +240,8 @@ int db_query(db *d, const char *field, const char *op, const char *value,
     bool numeric = parse_int64(value, &v);
     bool indexed = d->has_index && d->indexed_field[0] != '\0' &&
                    strcmp(field, d->indexed_field) == 0 && numeric &&
-                   strcmp(op, "!=") != 0 && strcmp(op, "<>") != 0;
+                   strcmp(op, "!=") != 0 && strcmp(op, "<>") != 0 &&
+                   strcmp(op, "LIKE") != 0;
 
     if (indexed && !force_scan) {
         int64_t lo = 0;
@@ -272,7 +304,7 @@ static void index_build_cb(doc_id id, const char *json, void *ctx) {
     index_build_ctx *c = (index_build_ctx *)ctx;
     cJSON *doc = cJSON_Parse(json);
     if (!doc) return;
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(doc, c->field);
+    cJSON *item = resolve_path(doc, c->field);
     if (cJSON_IsNumber(item)) {
         if (btree_insert(&c->d->idx, (int64_t)item->valuedouble, id) == 0) {
             c->indexed++;

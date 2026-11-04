@@ -13,6 +13,18 @@ static char *trim(char *s) {
     return s;
 }
 
+static doc_id parse_doc_id(const char *str) {
+    if (!str || !*str) return 0;
+    char *end = NULL;
+    unsigned long v = strtoul(str, &end, 10);
+    if (end && *end != '\0') return 0;
+    if (v < 65536) {
+        if (v == 0) v = 1;
+        return (doc_id)((1u << 16) | (v - 1));
+    }
+    return (doc_id)v;
+}
+
 static void print_usage(const char *prog) {
     printf("usage:\n");
     printf("  %s <db-file>   interactive shell\n", prog);
@@ -228,7 +240,7 @@ int main(int argc, char **argv) {
             if (!idstr) {
                 printf("usage: delete <id>\n");
             } else {
-                doc_id id = (doc_id)strtoul(idstr, NULL, 10);
+                doc_id id = parse_doc_id(idstr);
                 if (db_delete(d, id) == 0) printf("deleted %u\n", id);
                 else printf("document %u not found\n", id);
             }
@@ -239,7 +251,7 @@ int main(int argc, char **argv) {
             if (!idstr || !json) {
                 printf("usage: update <id> <json>\n");
             } else {
-                doc_id id = (doc_id)strtoul(idstr, NULL, 10);
+                doc_id id = parse_doc_id(idstr);
                 char err[128];
                 doc_id nid = db_update(d, id, trim(json), err, sizeof(err));
                 if (nid == 0) printf("error: %s\n", err);
