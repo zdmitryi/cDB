@@ -38,14 +38,17 @@ int storage_delete(storage *st, doc_id id);
 int storage_is_deleted(storage *st, doc_id id);
 uint32_t storage_doc_count(storage *st);
 uint32_t storage_live_count(storage *st);
-void storage_get_indexed_field(storage *st, char *out, size_t out_size);
-void storage_set_indexed_field(storage *st, const char *field);
+int storage_index_count(storage *st);
+int storage_index_find(storage *st, const char *field);
+int storage_index_add(storage *st, const char *field);
+void storage_index_drop(storage *st, int slot);
+page_id storage_index_root(storage *st, int slot);
+void storage_set_index_root(storage *st, int slot, page_id root);
+bool storage_index_enabled(storage *st, int slot);
+void storage_set_index_enabled(storage *st, int slot, bool on);
+void storage_index_field(storage *st, int slot, char *out, size_t out_size);
 doc_id storage_id_from_ptr(doc_ptr p);
 doc_ptr storage_ptr_from_id(doc_id id);
 int storage_scan(storage *st, doc_visit cb, void *ctx);
-page_id storage_index_root(storage *st);
-void storage_set_index_root(storage *st, page_id root);
-bool storage_index_enabled(storage *st);
-void storage_set_index_enabled(storage *st, bool on);
 
 #endif

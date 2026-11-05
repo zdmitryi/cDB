@@ -197,27 +197,102 @@ uint32_t storage_live_count(storage *st) {
     return live;
 }
 
-void storage_get_indexed_field(storage *st, char *out, size_t out_size) {
-    if (!out || out_size == 0) return;
-    out[0] = '\0';
-    if (!st) return;
+int storage_index_count(storage *st) {
+    if (!st) return 0;
     page0_header *cat = catalog(st);
-    if (!cat) return;
-    size_t n = strnlen(cat->indexed_field, sizeof(cat->indexed_field));
-    if (n >= out_size) n = out_size - 1;
-    memcpy(out, cat->indexed_field, n);
-    out[n] = '\0';
+    if (!cat) return 0;
+    int n = 0;
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (cat->indexes[i].enabled) n++;
+    }
+    return n;
 }
 
-void storage_set_indexed_field(storage *st, const char *field) {
-    if (!st || !field) return;
+int storage_index_find(storage *st, const char *field) {
+    if (!st || !field) return -1;
+    page0_header *cat = catalog(st);
+    if (!cat) return -1;
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (cat->indexes[i].enabled &&
+            strncmp(cat->indexes[i].field, field, CDB_FIELD_LEN) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int storage_index_add(storage *st, const char *field) {
+    if (!st || !field || !*field) return -1;
+    page0_header *cat = catalog(st);
+    if (!cat) return -1;
+    int slot = storage_index_find(st, field);
+    if (slot >= 0) return slot;
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (!cat->indexes[i].enabled) {
+            cat = catalog(st);
+            memset(cat->indexes[i].field, 0, CDB_FIELD_LEN);
+            size_t n = strlen(field);
+            if (n >= CDB_FIELD_LEN) n = CDB_FIELD_LEN - 1;
+            memcpy(cat->indexes[i].field, field, n);
+            cat->indexes[i].root = INVALID_PAGE;
+            cat->indexes[i].enabled = 1;
+            bp_mark_dirty(st->bp, 0);
+            return i;
+        }
+    }
+    return -1;
+}
+
+void storage_index_drop(storage *st, int slot) {
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return;
     page0_header *cat = catalog(st);
     if (!cat) return;
-    memset(cat->indexed_field, 0, sizeof(cat->indexed_field));
-    size_t n = strlen(field);
-    if (n >= sizeof(cat->indexed_field)) n = sizeof(cat->indexed_field) - 1;
-    memcpy(cat->indexed_field, field, n);
+    memset(cat->indexes[slot].field, 0, CDB_FIELD_LEN);
+    cat->indexes[slot].root = INVALID_PAGE;
+    cat->indexes[slot].enabled = 0;
     bp_mark_dirty(st->bp, 0);
+}
+
+page_id storage_index_root(storage *st, int slot) {
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return INVALID_PAGE;
+    page0_header *cat = catalog(st);
+    if (!cat) return INVALID_PAGE;
+    return cat->indexes[slot].root;
+}
+
+void storage_set_index_root(storage *st, int slot, page_id root) {
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return;
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    cat->indexes[slot].root = root;
+    bp_mark_dirty(st->bp, 0);
+}
+
+bool storage_index_enabled(storage *st, int slot) {
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return false;
+    page0_header *cat = catalog(st);
+    if (!cat) return false;
+    return cat->indexes[slot].enabled != 0;
+}
+
+void storage_set_index_enabled(storage *st, int slot, bool on) {
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return;
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    cat->indexes[slot].enabled = on ? 1 : 0;
+    bp_mark_dirty(st->bp, 0);
+}
+
+void storage_index_field(storage *st, int slot, char *out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!st || slot < 0 || slot >= CDB_MAX_INDEXES) return;
+    page0_header *cat = catalog(st);
+    if (!cat) return;
+    size_t n = strnlen(cat->indexes[slot].field, CDB_FIELD_LEN);
+    if (n >= out_size) n = out_size - 1;
+    memcpy(out, cat->indexes[slot].field, n);
+    out[n] = '\0';
 }
 
 int storage_scan(storage *st, doc_visit cb, void *ctx) {
@@ -248,30 +323,4 @@ int storage_scan(storage *st, doc_visit cb, void *ctx) {
         page = next;
     }
     return 0;
-}
-
-page_id storage_index_root(storage *st) {
-    page0_header *cat = catalog(st);
-    if (!cat) return INVALID_PAGE;
-    return cat->index_root;
-}
-
-void storage_set_index_root(storage *st, page_id root) {
-    page0_header *cat = catalog(st);
-    if (!cat) return;
-    cat->index_root = root;
-    bp_mark_dirty(st->bp, 0);
-}
-
-bool storage_index_enabled(storage *st) {
-    page0_header *cat = catalog(st);
-    if (!cat) return false;
-    return cat->index_enabled != 0;
-}
-
-void storage_set_index_enabled(storage *st, bool on) {
-    page0_header *cat = catalog(st);
-    if (!cat) return;
-    cat->index_enabled = on ? 1 : 0;
-    bp_mark_dirty(st->bp, 0);
 }

@@ -55,10 +55,12 @@ db *db_open(const char *path, uint32_t cache_pages) {
         free(d);
         return NULL;
     }
-    btree_init(&d->idx, d->pg, d->bp);
-    d->idx.root = storage_index_root(d->st);
-    storage_get_indexed_field(d->st, d->indexed_field, sizeof(d->indexed_field));
-    d->has_index = storage_index_enabled(d->st) && d->indexed_field[0] != '\0';
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        btree_init(&d->indexes[i], d->pg, d->bp);
+        if (storage_index_enabled(d->st, i)) {
+            d->indexes[i].root = storage_index_root(d->st, i);
+        }
+    }
     return d;
 }
 
@@ -90,28 +92,27 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     }
     doc_id id = storage_id_from_ptr(dp);
 
-    if (d->indexed_field[0] == '\0') {
+    if (storage_index_count(d->st) == 0) {
         cJSON *child = root->child;
         while (child) {
             if (cJSON_IsNumber(child) && child->string && child->string[0]) {
-                snprintf(d->indexed_field, sizeof(d->indexed_field), "%s", child->string);
-                storage_set_indexed_field(d->st, d->indexed_field);
-                d->has_index = true;
-                storage_set_index_enabled(d->st, true);
-                break;
+                db_create_index(d, child->string);
+                cJSON_Delete(root);
+                return id;
             }
             child = child->next;
         }
     }
 
-    if (d->indexed_field[0] != '\0') {
-        cJSON *value = resolve_path(root, d->indexed_field);
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (!storage_index_enabled(d->st, i)) continue;
+        char field[CDB_FIELD_LEN];
+        storage_index_field(d->st, i, field, sizeof(field));
+        cJSON *value = resolve_path(root, field);
         if (cJSON_IsNumber(value)) {
             int64_t key = (int64_t)value->valuedouble;
-            if (btree_insert(&d->idx, key, id) == 0) {
-                d->has_index = true;
-                storage_set_index_root(d->st, d->idx.root);
-                storage_set_index_enabled(d->st, true);
+            if (btree_insert(&d->indexes[i], key, id) == 0) {
+                storage_set_index_root(d->st, i, d->indexes[i].root);
             }
         }
     }
@@ -238,8 +239,8 @@ int db_query(db *d, const char *field, const char *op, const char *value,
 
     int64_t v = 0;
     bool numeric = parse_int64(value, &v);
-    bool indexed = d->has_index && d->indexed_field[0] != '\0' &&
-                   strcmp(field, d->indexed_field) == 0 && numeric &&
+    int slot = storage_index_find(d->st, field);
+    bool indexed = slot >= 0 && numeric &&
                    strcmp(op, "!=") != 0 && strcmp(op, "<>") != 0 &&
                    strcmp(op, "LIKE") != 0;
 
@@ -269,7 +270,7 @@ int db_query(db *d, const char *field, const char *op, const char *value,
         }
         if (valid) {
             res->used_index = true;
-            return btree_range(&d->idx, lo, hi, index_cb, &ctx);
+            return btree_range(&d->indexes[slot], lo, hi, index_cb, &ctx);
         }
     }
 
@@ -295,7 +296,7 @@ int db_query_all(db *d, bool print, query_result *res) {
 }
 
 typedef struct {
-    db *d;
+    btree *tree;
     const char *field;
     uint32_t indexed;
 } index_build_ctx;
@@ -306,7 +307,7 @@ static void index_build_cb(doc_id id, const char *json, void *ctx) {
     if (!doc) return;
     cJSON *item = resolve_path(doc, c->field);
     if (cJSON_IsNumber(item)) {
-        if (btree_insert(&c->d->idx, (int64_t)item->valuedouble, id) == 0) {
+        if (btree_insert(c->tree, (int64_t)item->valuedouble, id) == 0) {
             c->indexed++;
         }
     }
@@ -315,21 +316,43 @@ static void index_build_cb(doc_id id, const char *json, void *ctx) {
 
 int db_create_index(db *d, const char *field) {
     if (!d || !field || !*field) return -1;
-    snprintf(d->indexed_field, sizeof(d->indexed_field), "%s", field);
-    storage_set_indexed_field(d->st, d->indexed_field);
+    int slot = storage_index_add(d->st, field);
+    if (slot < 0) return -1;
 
-    btree_init(&d->idx, d->pg, d->bp);
-    storage_set_index_root(d->st, INVALID_PAGE);
-    d->has_index = true;
-    storage_set_index_enabled(d->st, true);
+    char name[CDB_FIELD_LEN];
+    storage_index_field(d->st, slot, name, sizeof(name));
+
+    btree_init(&d->indexes[slot], d->pg, d->bp);
+    storage_set_index_root(d->st, slot, INVALID_PAGE);
 
     index_build_ctx ctx;
-    ctx.d = d;
-    ctx.field = d->indexed_field;
+    ctx.tree = &d->indexes[slot];
+    ctx.field = name;
     ctx.indexed = 0;
     storage_scan(d->st, index_build_cb, &ctx);
 
-    storage_set_index_root(d->st, d->idx.root);
+    storage_set_index_root(d->st, slot, d->indexes[slot].root);
+    return slot;
+}
+
+int db_drop_index(db *d, const char *field) {
+    if (!d || !field) return -1;
+    int slot = storage_index_find(d->st, field);
+    if (slot < 0) return -1;
+    storage_index_drop(d->st, slot);
+    btree_init(&d->indexes[slot], d->pg, d->bp);
+    return 0;
+}
+
+int db_index_count(db *d) {
+    if (!d) return 0;
+    return storage_index_count(d->st);
+}
+
+int db_index_field(db *d, int slot, char *out, size_t out_size) {
+    if (!d) return -1;
+    if (!storage_index_enabled(d->st, slot)) return -1;
+    storage_index_field(d->st, slot, out, out_size);
     return 0;
 }
 
@@ -371,6 +394,18 @@ static void vacuum_cb(doc_id id, const char *json, void *ctx) {
 
 db *db_vacuum(db *d, uint32_t cache_pages) {
     if (!d) return NULL;
+    char fields[CDB_MAX_INDEXES][CDB_FIELD_LEN];
+    int nfields = 0;
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (!storage_index_enabled(d->st, i)) continue;
+        char name[CDB_FIELD_LEN];
+        storage_index_field(d->st, i, name, sizeof(name));
+        if (name[0]) {
+            snprintf(fields[nfields], CDB_FIELD_LEN, "%s", name);
+            nfields++;
+        }
+    }
+
     char path[512];
     snprintf(path, sizeof(path), "%s", d->pg->path);
     char tmp[560];
@@ -380,11 +415,8 @@ db *db_vacuum(db *d, uint32_t cache_pages) {
     db *nd = db_open(tmp, cache_pages);
     if (!nd) return d;
 
-    if (d->indexed_field[0] != '\0') {
-        snprintf(nd->indexed_field, sizeof(nd->indexed_field), "%s", d->indexed_field);
-        storage_set_indexed_field(nd->st, nd->indexed_field);
-        storage_set_index_enabled(nd->st, true);
-        nd->has_index = true;
+    for (int i = 0; i < nfields; i++) {
+        db_create_index(nd, fields[i]);
     }
 
     vacuum_ctx ctx;

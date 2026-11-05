@@ -281,7 +281,10 @@ static void test_dynamic_index(void) {
 
     db_close(d);
     d = db_open("test_dyn.db", 8);
-    check(d != NULL && strcmp(d->indexed_field, "weight") == 0, "dyn: field persists");
+    check(d != NULL, "dyn: reopen");
+    char fname[CDB_FIELD_LEN];
+    check(db_index_count(d) == 1 && db_index_field(d, 0, fname, sizeof(fname)) == 0 &&
+          strcmp(fname, "weight") == 0, "dyn: field persists");
     db_query(d, "weight", ">", "70", false, false, &r);
     check(r.matched == 1 && r.used_index, "dyn: index persists");
     db_close(d);
@@ -361,6 +364,46 @@ static void test_vacuum(void) {
     remove("test_vac.db");
 }
 
+static void test_multi_index(void) {
+    remove("test_multi.db");
+    db *d = db_open("test_multi.db", 8);
+    check(d != NULL, "multi: opens");
+
+    check(db_create_index(d, "age") == 0, "multi: index age");
+    check(db_create_index(d, "weight") == 1, "multi: index weight");
+    check(db_create_index(d, "age") == 0, "multi: duplicate index reuses slot");
+    check(db_index_count(d) == 2, "multi: two indexes");
+
+    char err[128];
+    check(db_insert(d, "{\"name\": \"a\", \"age\": 20, \"weight\": 80}", err, sizeof(err)) != 0, "multi: insert a");
+    check(db_insert(d, "{\"name\": \"b\", \"age\": 30, \"weight\": 60}", err, sizeof(err)) != 0, "multi: insert b");
+    check(db_insert(d, "{\"name\": \"c\", \"age\": 40, \"weight\": 90}", err, sizeof(err)) != 0, "multi: insert c");
+
+    query_result r;
+    db_query(d, "age", ">", "25", false, false, &r);
+    check(r.matched == 2 && r.used_index, "multi: age uses its index");
+    db_query(d, "weight", ">", "70", false, false, &r);
+    check(r.matched == 2 && r.used_index, "multi: weight uses its index");
+    db_query(d, "weight", "=", "60", false, false, &r);
+    check(r.matched == 1 && r.used_index, "multi: weight equality");
+    db_query(d, "name", "=", "b", false, false, &r);
+    check(r.matched == 1 && !r.used_index, "multi: name uses scan");
+
+    check(db_drop_index(d, "weight") == 0, "multi: drop weight");
+    check(db_index_count(d) == 1, "multi: one index left");
+    db_query(d, "weight", ">", "70", false, false, &r);
+    check(r.matched == 2 && !r.used_index, "multi: dropped index falls back to scan");
+
+    db_close(d);
+    d = db_open("test_multi.db", 8);
+    check(d != NULL && db_index_count(d) == 1, "multi: index count persists");
+    db_query(d, "age", ">", "25", false, false, &r);
+    check(r.matched == 2 && r.used_index, "multi: remaining index works after restart");
+
+    db_close(d);
+    remove("test_multi.db");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -372,6 +415,7 @@ int main(void) {
     test_dynamic_index();
     test_delete_update();
     test_vacuum();
+    test_multi_index();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

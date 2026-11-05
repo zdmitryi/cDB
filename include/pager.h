@@ -4,7 +4,15 @@
 #include "defs.h"
 
 #define CDB_MAGIC 0x43444231u
-#define CDB_VERSION 1u
+#define CDB_VERSION 2u
+#define CDB_MAX_INDEXES 4
+#define CDB_FIELD_LEN 32
+
+typedef struct {
+    char field[CDB_FIELD_LEN];
+    uint32_t root;
+    uint32_t enabled;
+} index_meta;
 
 typedef struct {
     uint32_t magic;
@@ -13,10 +21,8 @@ typedef struct {
     uint32_t used_pages;
     uint32_t first_doc_page;
     uint32_t last_doc_page;
-    uint32_t index_root;
-    uint32_t index_enabled;
     uint64_t doc_count;
-    char indexed_field[32];
+    index_meta indexes[CDB_MAX_INDEXES];
 } page0_header;
 
 typedef struct sys_handle sys_handle;

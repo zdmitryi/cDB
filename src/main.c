@@ -35,6 +35,8 @@ static void cmd_help(void) {
     printf("commands:\n");
     printf("  insert {\"name\": \"Ivan\", \"age\": 20}\n");
     printf("  create index <field>\n");
+    printf("  drop index <field>\n");
+    printf("  indexes\n");
     printf("  find age > 18\n");
     printf("  find name = Ivan\n");
     printf("  find all\n");
@@ -48,7 +50,13 @@ static void cmd_help(void) {
 
 static void cmd_stats(db *d) {
     printf("documents: %u total, %u live\n", storage_doc_count(d->st), db_live_count(d));
-    printf("index: %s\n", d->has_index ? d->indexed_field : "none");
+    printf("indexes: %d\n", db_index_count(d));
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        char name[CDB_FIELD_LEN];
+        if (db_index_field(d, i, name, sizeof(name)) == 0) {
+            printf("  [%d] %s\n", i, name);
+        }
+    }
     printf("buffer pool: %u pages, hits %llu, misses %llu, evictions %llu\n",
            d->bp->capacity,
            (unsigned long long)d->bp->hits,
@@ -58,6 +66,20 @@ static void cmd_stats(db *d) {
            d->pg->page_count,
            (unsigned long long)d->pg->direct_reads,
            (unsigned long long)d->pg->flushes);
+}
+
+static void cmd_indexes(db *d) {
+    int n = db_index_count(d);
+    if (n == 0) {
+        printf("no indexes\n");
+        return;
+    }
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        char name[CDB_FIELD_LEN];
+        if (db_index_field(d, i, name, sizeof(name)) == 0) {
+            printf("[%d] %s\n", i, name);
+        }
+    }
 }
 
 static void cmd_find(db *d, char *args) {
@@ -213,6 +235,8 @@ int main(int argc, char **argv) {
             cmd_help();
         } else if (!strcmp(cmd, "stats")) {
             cmd_stats(d);
+        } else if (!strcmp(cmd, "indexes")) {
+            cmd_indexes(d);
         } else if (!strcmp(cmd, "flush")) {
             bp_flush(d->bp);
             printf("flushed\n");
@@ -231,8 +255,19 @@ int main(int argc, char **argv) {
             if (!*field) {
                 printf("usage: create index <field>\n");
             } else {
-                db_create_index(d, field);
-                printf("index created on %s\n", d->indexed_field);
+                int slot = db_create_index(d, field);
+                if (slot < 0) printf("cannot create index on %s\n", field);
+                else printf("index [%d] created on %s\n", slot, field);
+            }
+        } else if (!strncmp(cmd, "drop index", 10) &&
+                   (cmd[10] == ' ' || cmd[10] == '\t')) {
+            char *field = trim(cmd + 10);
+            if (!*field) {
+                printf("usage: drop index <field>\n");
+            } else if (db_drop_index(d, field) == 0) {
+                printf("index dropped on %s\n", field);
+            } else {
+                printf("no index on %s\n", field);
             }
         } else if (!strncmp(cmd, "delete", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
             char *rest = trim(cmd + 6);

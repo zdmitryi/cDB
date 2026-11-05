@@ -183,10 +183,12 @@ pager *pager_open(const char *path) {
         hdr.used_pages = 1;
         hdr.first_doc_page = INVALID_PAGE;
         hdr.last_doc_page = INVALID_PAGE;
-        hdr.index_root = INVALID_PAGE;
-        hdr.index_enabled = 0;
         hdr.doc_count = 0;
-        hdr.indexed_field[0] = '\0';
+        for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+            hdr.indexes[i].field[0] = '\0';
+            hdr.indexes[i].root = INVALID_PAGE;
+            hdr.indexes[i].enabled = 0;
+        }
         memcpy(p->base, &hdr, sizeof(hdr));
     } else {
         page0_header hdr;
