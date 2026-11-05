@@ -63,8 +63,8 @@ static void cmd_stats(db *d) {
            (unsigned long long)d->bp->hits,
            (unsigned long long)d->bp->misses,
            (unsigned long long)d->bp->evictions);
-    printf("pager: %u pages, direct reads %llu, flushes %llu\n",
-           d->pg->page_count,
+    printf("pager: %u pages used, direct reads %llu, flushes %llu\n",
+           pager_used_pages(d->pg),
            (unsigned long long)d->pg->direct_reads,
            (unsigned long long)d->pg->flushes);
 }

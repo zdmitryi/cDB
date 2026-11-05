@@ -416,6 +416,36 @@ static void test_multi_index(void) {
     remove("test_multi.db");
 }
 
+static void test_reopen_growth(void) {
+    remove("test_grow.db");
+    db *d = db_open("test_grow.db", 8);
+    check(d != NULL, "grow: opens");
+    char err[128];
+    char json[128];
+    for (int i = 0; i < 300; i++) {
+        snprintf(json, sizeof(json), "{\"name\": \"a%d\", \"age\": %d}", i, i % 50);
+        db_insert(d, json, err, sizeof(err));
+    }
+    db_close(d);
+
+    d = db_open("test_grow.db", 8);
+    check(d != NULL && storage_doc_count(d->st) == 300, "grow: 300 after reopen");
+    for (int i = 0; i < 300; i++) {
+        snprintf(json, sizeof(json), "{\"name\": \"b%d\", \"age\": %d}", i, i % 50);
+        db_insert(d, json, err, sizeof(err));
+    }
+    db_close(d);
+
+    d = db_open("test_grow.db", 8);
+    check(d != NULL && storage_doc_count(d->st) == 600, "grow: 600 after second reopen");
+    check(db_live_count(d) == 600, "grow: all live");
+    query_result r;
+    db_query(d, "age", "=", "7", false, false, &r);
+    check(r.matched == 12 && r.used_index, "grow: index intact");
+    db_close(d);
+    remove("test_grow.db");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -428,6 +458,7 @@ int main(void) {
     test_delete_update();
     test_vacuum();
     test_multi_index();
+    test_reopen_growth();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

@@ -173,6 +173,7 @@ pager *pager_open(const char *path) {
     if (sys_map_file(sh, mapped, &p->base) < 0) goto fail;
     p->mapped_size = mapped;
     p->file_size = mapped;
+    p->page_count = (uint32_t)(p->file_size / PAGE_SIZE);
 
     if (file_size < PAGE_SIZE) {
         page0_header hdr;
@@ -200,7 +201,6 @@ pager *pager_open(const char *path) {
         }
     }
 
-    p->page_count = (uint32_t)(p->file_size / PAGE_SIZE);
     p->direct_reads = 0;
     p->flushes = 0;
     return p;

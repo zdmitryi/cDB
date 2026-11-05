@@ -13,6 +13,15 @@ bp_frame *bp_find_frame(buffer_pool *bp, page_id num) {
     return NULL;
 }
 
+static void bp_write_out(buffer_pool *bp, page_id id, const uint8_t *data) {
+    uint8_t *dst = pager_get_page(bp->pg, id);
+    if (!dst) return;
+    uint32_t used = 0;
+    if (id == 0) used = ((page0_header *)dst)->used_pages;
+    memcpy(dst, data, PAGE_SIZE);
+    if (id == 0) ((page0_header *)dst)->used_pages = used;
+}
+
 static bp_frame *bp_evict(buffer_pool *bp) {
     bp_frame *victim = NULL;
     for (uint32_t i = 0; i < bp->capacity; i++) {
@@ -29,10 +38,7 @@ static bp_frame *bp_evict(buffer_pool *bp) {
             }
         }
         if (victim->dirty) {
-            uint8_t *dst = pager_get_page(bp->pg, victim->id);
-            if (dst) {
-                memcpy(dst, victim->data, PAGE_SIZE);
-            }
+            bp_write_out(bp, victim->id, victim->data);
             victim->dirty = false;
         }
         bp->evictions++;
@@ -108,10 +114,7 @@ void bp_flush(buffer_pool *bp) {
     for (uint32_t i = 0; i < bp->capacity; i++) {
         bp_frame *f = &bp->frames[i];
         if (f->valid && f->dirty) {
-            uint8_t *dst = pager_get_page(bp->pg, f->id);
-            if (dst) {
-                memcpy(dst, f->data, PAGE_SIZE);
-            }
+            bp_write_out(bp, f->id, f->data);
             f->dirty = false;
         }
     }
