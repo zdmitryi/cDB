@@ -123,9 +123,8 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
 
 typedef struct {
     db *d;
-    const char *field;
-    const char *op;
-    const char *value;
+    const db_condition *conds;
+    int nconds;
     bool print;
     query_result *res;
 } scan_ctx;
@@ -186,13 +185,20 @@ static bool eval_item(cJSON *item, const char *op, const char *value) {
     return false;
 }
 
+static bool doc_matches(cJSON *doc, const db_condition *conds, int nconds) {
+    for (int i = 0; i < nconds; i++) {
+        cJSON *item = resolve_path(doc, conds[i].field);
+        if (!eval_item(item, conds[i].op, conds[i].value)) return false;
+    }
+    return true;
+}
+
 static void scan_cb(doc_id id, const char *json, void *ctx) {
     scan_ctx *c = (scan_ctx *)ctx;
     c->res->scanned++;
     cJSON *doc = cJSON_Parse(json);
     if (!doc) return;
-    cJSON *item = resolve_path(doc, c->field);
-    if (eval_item(item, c->op, c->value)) {
+    if (doc_matches(doc, c->conds, c->nconds)) {
         c->res->matched++;
         if (c->print) printf("[%u] %s\n", id, json);
     }
@@ -206,9 +212,7 @@ static void index_cb(doc_id id, void *ctx) {
     if (storage_get(c->d->st, id, buf, sizeof(buf)) != 0) return;
     cJSON *doc = cJSON_Parse(buf);
     if (!doc) return;
-    cJSON *item = resolve_path(doc, c->field);
-    bool ok = eval_item(item, c->op, c->value);
-    if (ok) {
+    if (doc_matches(doc, c->conds, c->nconds)) {
         c->res->matched++;
         if (c->print) printf("[%u] %s\n", id, buf);
     }
@@ -224,57 +228,77 @@ static bool parse_int64(const char *s, int64_t *out) {
     return true;
 }
 
-int db_query(db *d, const char *field, const char *op, const char *value,
-             bool force_scan, bool print, query_result *res) {
-    if (!d || !field || !op || !value || !res) return -1;
+int db_query_conditions(db *d, const db_condition *conds, int nconds,
+                        bool force_scan, bool print, query_result *res) {
+    if (!d || !res || nconds < 0) return -1;
+    if (nconds > 0 && !conds) return -1;
     memset(res, 0, sizeof(*res));
 
     scan_ctx ctx;
     ctx.d = d;
-    ctx.field = field;
-    ctx.op = op;
-    ctx.value = value;
+    ctx.conds = conds;
+    ctx.nconds = nconds;
     ctx.print = print;
     ctx.res = res;
 
-    int64_t v = 0;
-    bool numeric = parse_int64(value, &v);
-    int slot = storage_index_find(d->st, field);
-    bool indexed = slot >= 0 && numeric &&
-                   strcmp(op, "!=") != 0 && strcmp(op, "<>") != 0 &&
-                   strcmp(op, "LIKE") != 0;
+    int slot = -1;
+    int64_t lo = 0;
+    int64_t hi = 0;
+    bool valid_range = false;
 
-    if (indexed && !force_scan) {
-        int64_t lo = 0;
-        int64_t hi = 0;
-        bool valid = true;
-        if (!strcmp(op, "=") || !strcmp(op, "==")) {
-            lo = v;
-            hi = v;
-        } else if (!strcmp(op, ">")) {
-            if (v == INT64_MAX) valid = false;
-            lo = v + 1;
-            hi = INT64_MAX;
-        } else if (!strcmp(op, ">=")) {
-            lo = v;
-            hi = INT64_MAX;
-        } else if (!strcmp(op, "<")) {
-            if (v == INT64_MIN) valid = false;
-            lo = INT64_MIN;
-            hi = v - 1;
-        } else if (!strcmp(op, "<=")) {
-            lo = INT64_MIN;
-            hi = v;
-        } else {
-            valid = false;
-        }
-        if (valid) {
-            res->used_index = true;
-            return btree_range(&d->indexes[slot], lo, hi, index_cb, &ctx);
+    if (!force_scan) {
+        for (int i = 0; i < nconds; i++) {
+            int64_t v = 0;
+            if (!parse_int64(conds[i].value, &v)) continue;
+            int s = storage_index_find(d->st, conds[i].field);
+            if (s < 0) continue;
+            const char *op = conds[i].op;
+            int64_t a = 0;
+            int64_t b = 0;
+            bool ok = true;
+            if (!strcmp(op, "=") || !strcmp(op, "==")) {
+                a = v;
+                b = v;
+            } else if (!strcmp(op, ">")) {
+                if (v == INT64_MAX) ok = false;
+                else { a = v + 1; b = INT64_MAX; }
+            } else if (!strcmp(op, ">=")) {
+                a = v;
+                b = INT64_MAX;
+            } else if (!strcmp(op, "<")) {
+                if (v == INT64_MIN) ok = false;
+                else { a = INT64_MIN; b = v - 1; }
+            } else if (!strcmp(op, "<=")) {
+                a = INT64_MIN;
+                b = v;
+            } else {
+                ok = false;
+            }
+            if (!ok) continue;
+            slot = s;
+            lo = a;
+            hi = b;
+            valid_range = true;
+            break;
         }
     }
 
+    if (valid_range) {
+        res->used_index = true;
+        return btree_range(&d->indexes[slot], lo, hi, index_cb, &ctx);
+    }
+
     return storage_scan(d->st, scan_cb, &ctx);
+}
+
+int db_query(db *d, const char *field, const char *op, const char *value,
+             bool force_scan, bool print, query_result *res) {
+    if (!d || !field || !op || !value || !res) return -1;
+    db_condition c;
+    c.field = field;
+    c.op = op;
+    c.value = value;
+    return db_query_conditions(d, &c, 1, force_scan, print, res);
 }
 
 static void all_cb(doc_id id, const char *json, void *ctx) {

@@ -389,6 +389,18 @@ static void test_multi_index(void) {
     db_query(d, "name", "=", "b", false, false, &r);
     check(r.matched == 1 && !r.used_index, "multi: name uses scan");
 
+    db_condition conds[2];
+    conds[0].field = "age";
+    conds[0].op = ">";
+    conds[0].value = "25";
+    conds[1].field = "weight";
+    conds[1].op = ">";
+    conds[1].value = "70";
+    db_query_conditions(d, conds, 2, false, false, &r);
+    check(r.matched == 1 && r.used_index, "multi: AND uses index");
+    db_query_conditions(d, conds, 2, true, false, &r);
+    check(r.matched == 1 && !r.used_index, "multi: AND full scan");
+
     check(db_drop_index(d, "weight") == 0, "multi: drop weight");
     check(db_index_count(d) == 1, "multi: one index left");
     db_query(d, "weight", ">", "70", false, false, &r);

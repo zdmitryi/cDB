@@ -18,11 +18,19 @@ typedef struct {
     bool used_index;
 } query_result;
 
+typedef struct {
+    const char *field;
+    const char *op;
+    const char *value;
+} db_condition;
+
 db *db_open(const char *path, uint32_t cache_pages);
 void db_close(db *d);
 doc_id db_insert(db *d, const char *json, char *err, size_t err_len);
 int db_query(db *d, const char *field, const char *op, const char *value,
              bool force_scan, bool print, query_result *res);
+int db_query_conditions(db *d, const db_condition *conds, int nconds,
+                        bool force_scan, bool print, query_result *res);
 int db_query_all(db *d, bool print, query_result *res);
 int db_create_index(db *d, const char *field);
 int db_drop_index(db *d, const char *field);

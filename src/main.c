@@ -40,6 +40,7 @@ static void cmd_help(void) {
     printf("  find age > 18\n");
     printf("  find name = Ivan\n");
     printf("  find all\n");
+    printf("  SELECT * FROM docs WHERE age > 18 [AND name = Ivan]\n");
     printf("  delete <id>\n");
     printf("  update <id> {\"name\": \"Ivan\", \"age\": 21}\n");
     printf("  vacuum\n");
@@ -103,6 +104,86 @@ static void cmd_find(db *d, char *args) {
     double t0 = db_now_ms();
     query_result r;
     db_query(d, field, op, value, false, true, &r);
+    double t1 = db_now_ms();
+    printf("%u matched, %u scanned, %s, %.3f ms\n",
+           r.matched, r.scanned, r.used_index ? "index" : "full scan", t1 - t0);
+}
+
+static int starts_word(const char *s, const char *w) {
+    while (*w) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*w)) return 0;
+        s++;
+        w++;
+    }
+    return *s == '\0' || isspace((unsigned char)*s);
+}
+
+static void strip_quotes(char *s) {
+    size_t n = strlen(s);
+    if (n >= 2) {
+        if ((s[0] == '"' && s[n - 1] == '"') ||
+            (s[0] == '\'' && s[n - 1] == '\'')) {
+            memmove(s, s + 1, n - 2);
+            s[n - 2] = '\0';
+        }
+    }
+}
+
+static int parse_conditions(char *expr, db_condition *conds, int max) {
+    int n = 0;
+    char *tok = strtok(expr, " \t");
+    while (tok) {
+        if (starts_word(tok, "AND")) {
+            tok = strtok(NULL, " \t");
+            continue;
+        }
+        char *field = tok;
+        char *op = strtok(NULL, " \t");
+        char *value = strtok(NULL, " \t");
+        if (!op || !value || n >= max) return -1;
+        strip_quotes(value);
+        conds[n].field = field;
+        conds[n].op = op;
+        conds[n].value = value;
+        n++;
+        tok = strtok(NULL, " \t");
+    }
+    return n;
+}
+
+static void cmd_select(db *d, char *cmd) {
+    char *kw = strtok(cmd, " \t");
+    char *star = strtok(NULL, " \t");
+    char *from = strtok(NULL, " \t");
+    char *table = strtok(NULL, " \t");
+    if (!kw || !starts_word(kw, "SELECT") || !star || strcmp(star, "*") != 0 ||
+        !from || !starts_word(from, "FROM") || !table) {
+        printf("usage: SELECT * FROM docs [WHERE field op value [AND ...]]\n");
+        return;
+    }
+
+    char *rest = strtok(NULL, "");
+    db_condition conds[8];
+    int n = 0;
+    if (rest) {
+        rest = trim(rest);
+        if (*rest) {
+            if (!starts_word(rest, "WHERE")) {
+                printf("expected WHERE\n");
+                return;
+            }
+            char *expr = trim(rest + 5);
+            n = parse_conditions(expr, conds, 8);
+            if (n < 0) {
+                printf("bad condition list\n");
+                return;
+            }
+        }
+    }
+
+    double t0 = db_now_ms();
+    query_result r;
+    db_query_conditions(d, conds, n, false, true, &r);
     double t1 = db_now_ms();
     printf("%u matched, %u scanned, %s, %.3f ms\n",
            r.matched, r.scanned, r.used_index ? "index" : "full scan", t1 - t0);
@@ -300,6 +381,8 @@ int main(int argc, char **argv) {
             else printf("inserted doc %u\n", id);
         } else if (!strncmp(cmd, "find", 4) && (cmd[4] == ' ' || cmd[4] == '\t')) {
             cmd_find(d, trim(cmd + 4));
+        } else if (starts_word(cmd, "select")) {
+            cmd_select(d, cmd);
         } else {
             printf("unknown command (type help)\n");
         }
