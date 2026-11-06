@@ -3,6 +3,7 @@
 
 #include "defs.h"
 #include "pager.h"
+#include "wal.h"
 
 typedef struct {
     page_id id;
@@ -13,6 +14,12 @@ typedef struct {
 } bp_frame;
 
 typedef struct {
+    page_id id;
+    bool was_dirty;
+    uint8_t before[PAGE_SIZE];
+} bp_txn_page;
+
+typedef struct {
     pager *pg;
     bp_frame *frames;
     uint32_t capacity;
@@ -20,6 +27,11 @@ typedef struct {
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
+    wal *log;
+    bool in_txn;
+    bp_txn_page *txn;
+    uint32_t txn_count;
+    uint32_t txn_cap;
 } buffer_pool;
 
 buffer_pool *bp_create(pager *pg, uint32_t capacity);
@@ -28,5 +40,10 @@ uint8_t *bp_fetch(buffer_pool *bp, page_id num);
 void bp_mark_dirty(buffer_pool *bp, page_id num);
 void bp_flush(buffer_pool *bp);
 bp_frame *bp_find_frame(buffer_pool *bp, page_id num);
+void bp_attach_wal(buffer_pool *bp, wal *w);
+int bp_begin(buffer_pool *bp);
+int bp_commit(buffer_pool *bp);
+int bp_rollback(buffer_pool *bp);
+bool bp_in_txn(buffer_pool *bp);
 
 #endif

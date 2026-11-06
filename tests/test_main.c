@@ -6,6 +6,7 @@
 #include "storage.h"
 #include "btree.h"
 #include "executor.h"
+#include "wal.h"
 
 static int failures = 0;
 
@@ -446,6 +447,113 @@ static void test_reopen_growth(void) {
     remove("test_grow.db");
 }
 
+static void test_wal_recovery(void) {
+    remove("test_wal.db");
+    remove("test_wal.db.wal");
+
+    pager *p = pager_open("test_wal.db");
+    check(p != NULL, "wal: pager opens");
+    wal *w = wal_open("test_wal.db");
+    check(w != NULL, "wal: file opens");
+    check(!wal_has_records(w), "wal: starts empty");
+
+    uint8_t image[PAGE_SIZE];
+    memset(image, 0, sizeof(image));
+    memset(image, 0xAB, 64);
+    page_id pid = 4;
+    uint8_t *img = image;
+    check(wal_log(w, &pid, &img, 1) == 0, "wal: writes record");
+    check(wal_has_records(w), "wal: has records");
+
+    wal_close(w);
+    pager_close(p);
+
+    p = pager_open("test_wal.db");
+    w = wal_open("test_wal.db");
+    int applied = wal_recover(w, p);
+    check(applied == 1, "wal: recovery applies record");
+    check(!wal_has_records(w), "wal: cleared after recovery");
+    uint8_t *page = pager_get_page(p, 4);
+    check(page != NULL && page[0] == 0xAB && page[63] == 0xAB, "wal: page image restored");
+
+    wal_close(w);
+    pager_close(p);
+    remove("test_wal.db");
+    remove("test_wal.db.wal");
+}
+
+static void test_transactions(void) {
+    remove("test_txn.db");
+    remove("test_txn.db.wal");
+    db *d = db_open("test_txn.db", 8);
+    check(d != NULL, "txn: opens");
+    char err[128];
+    check(db_insert(d, "{\"name\": \"a\", \"age\": 10}", err, sizeof(err)) != 0, "txn: base insert");
+
+    check(db_begin(d) == 0, "txn: begin");
+    check(db_begin(d) == -1, "txn: nested begin fails");
+    doc_id b = db_insert(d, "{\"name\": \"b\", \"age\": 20}", err, sizeof(err));
+    check(b != 0, "txn: insert in txn");
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "txn: sees uncommitted rows");
+    check(db_rollback(d) == 0, "txn: rollback");
+    check(db_rollback(d) == -1, "txn: rollback without txn fails");
+    db_query_all(d, false, &r);
+    check(r.matched == 1, "txn: rollback removes insert");
+    db_query(d, "age", ">=", "0", false, false, &r);
+    check(r.matched == 1, "txn: index rolled back");
+
+    check(db_begin(d) == 0, "txn: begin again");
+    doc_id c = db_insert(d, "{\"name\": \"c\", \"age\": 30}", err, sizeof(err));
+    check(c != 0, "txn: insert committed");
+    check(db_commit(d) == 0, "txn: commit");
+    check(db_commit(d) == -1, "txn: commit without txn fails");
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "txn: commit keeps insert");
+    db_close(d);
+
+    d = db_open("test_txn.db", 8);
+    check(d != NULL, "txn: reopen");
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "txn: committed insert persists");
+    db_close(d);
+    remove("test_txn.db");
+    remove("test_txn.db.wal");
+}
+
+static void test_crash_recovery(void) {
+    remove("test_crash.db");
+    remove("test_crash.db.wal");
+    db *d = db_open("test_crash.db", 8);
+    check(d != NULL, "crash: opens");
+    char err[128];
+    check(db_insert(d, "{\"name\": \"base\", \"age\": 1}", err, sizeof(err)) != 0, "crash: base insert");
+    check(db_begin(d) == 0, "crash: begin");
+    check(db_insert(d, "{\"name\": \"kept\", \"age\": 2}", err, sizeof(err)) != 0, "crash: txn insert");
+    check(db_commit(d) == 0, "crash: commit");
+    check(wal_has_records(d->log), "crash: wal holds committed pages");
+
+    free(d->bp->frames);
+    free(d->bp->txn);
+    free(d->bp);
+    pager_close(d->pg);
+    wal_close(d->log);
+    free(d);
+
+    d = db_open("test_crash.db", 8);
+    check(d != NULL, "crash: reopen after simulated crash");
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched == 2, "crash: committed rows recovered");
+    check(!wal_has_records(d->log), "crash: wal cleared");
+    db_query(d, "age", ">=", "1", false, false, &r);
+    check(r.matched == 2 && r.used_index, "crash: index recovered");
+    db_close(d);
+    remove("test_crash.db");
+    remove("test_crash.db.wal");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -459,6 +567,9 @@ int main(void) {
     test_vacuum();
     test_multi_index();
     test_reopen_growth();
+    test_wal_recovery();
+    test_transactions();
+    test_crash_recovery();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

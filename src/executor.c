@@ -42,15 +42,25 @@ db *db_open(const char *path, uint32_t cache_pages) {
         free(d);
         return NULL;
     }
-    d->bp = bp_create(d->pg, cache_pages);
-    if (!d->bp) {
+    d->log = wal_open(path);
+    if (!d->log) {
         pager_close(d->pg);
         free(d);
         return NULL;
     }
+    wal_recover(d->log, d->pg);
+    d->bp = bp_create(d->pg, cache_pages);
+    if (!d->bp) {
+        wal_close(d->log);
+        pager_close(d->pg);
+        free(d);
+        return NULL;
+    }
+    bp_attach_wal(d->bp, d->log);
     d->st = storage_open(d->pg, d->bp);
     if (!d->st) {
         bp_destroy(d->bp);
+        wal_close(d->log);
         pager_close(d->pg);
         free(d);
         return NULL;
@@ -69,6 +79,7 @@ void db_close(db *d) {
     bp_flush(d->bp);
     bp_destroy(d->bp);
     pager_close(d->pg);
+    wal_close(d->log);
     free(d);
 }
 
@@ -455,10 +466,37 @@ db *db_vacuum(db *d, uint32_t cache_pages) {
     if (rename(tmp, path) != 0) {
         return db_open(tmp, cache_pages);
     }
+    char tmp_wal[580];
+    snprintf(tmp_wal, sizeof(tmp_wal), "%s.wal", tmp);
+    remove(tmp_wal);
     return db_open(path, cache_pages);
 }
 
 uint32_t db_live_count(db *d) {
     if (!d) return 0;
     return storage_live_count(d->st);
+}
+
+int db_begin(db *d) {
+    if (!d) return -1;
+    return bp_begin(d->bp);
+}
+
+int db_commit(db *d) {
+    if (!d) return -1;
+    return bp_commit(d->bp);
+}
+
+int db_rollback(db *d) {
+    if (!d) return -1;
+    int rc = bp_rollback(d->bp);
+    if (rc != 0) return rc;
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (storage_index_enabled(d->st, i)) {
+            d->indexes[i].root = storage_index_root(d->st, i);
+        } else {
+            d->indexes[i].root = INVALID_PAGE;
+        }
+    }
+    return 0;
 }

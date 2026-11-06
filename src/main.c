@@ -44,6 +44,7 @@ static void cmd_help(void) {
     printf("  delete <id>\n");
     printf("  update <id> {\"name\": \"Ivan\", \"age\": 21}\n");
     printf("  vacuum\n");
+    printf("  begin / commit / rollback\n");
     printf("  stats\n");
     printf("  flush\n");
     printf("  exit\n");
@@ -321,14 +322,27 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd, "flush")) {
             bp_flush(d->bp);
             printf("flushed\n");
+        } else if (starts_word(cmd, "begin")) {
+            if (db_begin(d) == 0) printf("transaction started\n");
+            else printf("transaction already active\n");
+        } else if (starts_word(cmd, "commit")) {
+            if (db_commit(d) == 0) printf("committed\n");
+            else printf("no active transaction\n");
+        } else if (starts_word(cmd, "rollback")) {
+            if (db_rollback(d) == 0) printf("rolled back\n");
+            else printf("no active transaction\n");
         } else if (!strcmp(cmd, "vacuum") || !strcmp(cmd, "compact")) {
-            uint32_t before = pager_used_pages(d->pg);
-            db *nd = db_vacuum(d, 64);
-            if (!nd) {
-                printf("vacuum failed\n");
+            if (bp_in_txn(d->bp)) {
+                printf("commit or rollback first\n");
             } else {
-                d = nd;
-                printf("vacuum done: %u pages -> %u pages\n", before, pager_used_pages(d->pg));
+                uint32_t before = pager_used_pages(d->pg);
+                db *nd = db_vacuum(d, 64);
+                if (!nd) {
+                    printf("vacuum failed\n");
+                } else {
+                    d = nd;
+                    printf("vacuum done: %u pages -> %u pages\n", before, pager_used_pages(d->pg));
+                }
             }
         } else if (!strncmp(cmd, "create index", 12) &&
                    (cmd[12] == ' ' || cmd[12] == '\t')) {
@@ -388,6 +402,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (bp_in_txn(d->bp)) db_rollback(d);
     db_close(d);
     return 0;
 }

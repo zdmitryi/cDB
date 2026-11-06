@@ -9,6 +9,7 @@ typedef struct {
     pager *pg;
     buffer_pool *bp;
     storage *st;
+    wal *log;
     btree indexes[CDB_MAX_INDEXES];
 } db;
 
@@ -40,6 +41,9 @@ int db_delete(db *d, doc_id id);
 doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len);
 db *db_vacuum(db *d, uint32_t cache_pages);
 uint32_t db_live_count(db *d);
+int db_begin(db *d);
+int db_commit(db *d);
+int db_rollback(db *d);
 double db_now_ms(void);
 
 #endif

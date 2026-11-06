@@ -2,7 +2,7 @@ CC     = gcc
 CFLAGS = -Wall -Wextra -O2 -std=c11
 INC    = -Iinclude -Ilib
 
-CORE = src/pager.c src/buffer_pool.c src/storage.c src/btree.c src/executor.c
+CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/executor.c
 LIB  = lib/cJSON.c
 
 .PHONY: all clean test
