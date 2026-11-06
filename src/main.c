@@ -1,193 +1,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 
 #include "executor.h"
-
-static char *trim(char *s) {
-    while (*s && isspace((unsigned char)*s)) s++;
-    char *end = s + strlen(s);
-    while (end > s && isspace((unsigned char)end[-1])) end--;
-    *end = '\0';
-    return s;
-}
-
-static doc_id parse_doc_id(const char *str) {
-    if (!str || !*str) return 0;
-    char *end = NULL;
-    unsigned long v = strtoul(str, &end, 10);
-    if (end && *end != '\0') return 0;
-    if (v < 65536) {
-        if (v == 0) v = 1;
-        return (doc_id)((1u << 16) | (v - 1));
-    }
-    return (doc_id)v;
-}
+#include "commands.h"
+#include "server.h"
 
 static void print_usage(const char *prog) {
     printf("usage:\n");
-    printf("  %s <db-file>   interactive shell\n", prog);
-    printf("  %s bench       run benchmarks\n", prog);
-}
-
-static void cmd_help(void) {
-    printf("commands:\n");
-    printf("  insert {\"name\": \"Ivan\", \"age\": 20}\n");
-    printf("  create index <field>\n");
-    printf("  drop index <field>\n");
-    printf("  indexes\n");
-    printf("  find age > 18\n");
-    printf("  find name = Ivan\n");
-    printf("  find all\n");
-    printf("  SELECT * FROM docs WHERE age > 18 [AND name = Ivan]\n");
-    printf("  delete <id>\n");
-    printf("  update <id> {\"name\": \"Ivan\", \"age\": 21}\n");
-    printf("  vacuum\n");
-    printf("  begin / commit / rollback\n");
-    printf("  stats\n");
-    printf("  flush\n");
-    printf("  exit\n");
-}
-
-static void cmd_stats(db *d) {
-    printf("documents: %u total, %u live\n", storage_doc_count(d->st), db_live_count(d));
-    printf("indexes: %d\n", db_index_count(d));
-    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
-        char name[CDB_FIELD_LEN];
-        if (db_index_field(d, i, name, sizeof(name)) == 0) {
-            printf("  [%d] %s\n", i, name);
-        }
-    }
-    printf("buffer pool: %u pages, hits %llu, misses %llu, evictions %llu\n",
-           d->bp->capacity,
-           (unsigned long long)d->bp->hits,
-           (unsigned long long)d->bp->misses,
-           (unsigned long long)d->bp->evictions);
-    printf("pager: %u pages used, direct reads %llu, flushes %llu\n",
-           pager_used_pages(d->pg),
-           (unsigned long long)d->pg->direct_reads,
-           (unsigned long long)d->pg->flushes);
-}
-
-static void cmd_indexes(db *d) {
-    int n = db_index_count(d);
-    if (n == 0) {
-        printf("no indexes\n");
-        return;
-    }
-    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
-        char name[CDB_FIELD_LEN];
-        if (db_index_field(d, i, name, sizeof(name)) == 0) {
-            printf("[%d] %s\n", i, name);
-        }
-    }
-}
-
-static void cmd_find(db *d, char *args) {
-    char *field = strtok(args, " \t");
-    if (!field) {
-        printf("usage: find <field> <op> <value> | find all\n");
-        return;
-    }
-    if (!strcmp(field, "all")) {
-        query_result r;
-        db_query_all(d, true, &r);
-        printf("%u documents\n", r.matched);
-        return;
-    }
-    char *op = strtok(NULL, " \t");
-    char *value = strtok(NULL, " \t");
-    if (!op || !value) {
-        printf("usage: find <field> <op> <value>\n");
-        return;
-    }
-    double t0 = db_now_ms();
-    query_result r;
-    db_query(d, field, op, value, false, true, &r);
-    double t1 = db_now_ms();
-    printf("%u matched, %u scanned, %s, %.3f ms\n",
-           r.matched, r.scanned, r.used_index ? "index" : "full scan", t1 - t0);
-}
-
-static int starts_word(const char *s, const char *w) {
-    while (*w) {
-        if (tolower((unsigned char)*s) != tolower((unsigned char)*w)) return 0;
-        s++;
-        w++;
-    }
-    return *s == '\0' || isspace((unsigned char)*s);
-}
-
-static void strip_quotes(char *s) {
-    size_t n = strlen(s);
-    if (n >= 2) {
-        if ((s[0] == '"' && s[n - 1] == '"') ||
-            (s[0] == '\'' && s[n - 1] == '\'')) {
-            memmove(s, s + 1, n - 2);
-            s[n - 2] = '\0';
-        }
-    }
-}
-
-static int parse_conditions(char *expr, db_condition *conds, int max) {
-    int n = 0;
-    char *tok = strtok(expr, " \t");
-    while (tok) {
-        if (starts_word(tok, "AND")) {
-            tok = strtok(NULL, " \t");
-            continue;
-        }
-        char *field = tok;
-        char *op = strtok(NULL, " \t");
-        char *value = strtok(NULL, " \t");
-        if (!op || !value || n >= max) return -1;
-        strip_quotes(value);
-        conds[n].field = field;
-        conds[n].op = op;
-        conds[n].value = value;
-        n++;
-        tok = strtok(NULL, " \t");
-    }
-    return n;
-}
-
-static void cmd_select(db *d, char *cmd) {
-    char *kw = strtok(cmd, " \t");
-    char *star = strtok(NULL, " \t");
-    char *from = strtok(NULL, " \t");
-    char *table = strtok(NULL, " \t");
-    if (!kw || !starts_word(kw, "SELECT") || !star || strcmp(star, "*") != 0 ||
-        !from || !starts_word(from, "FROM") || !table) {
-        printf("usage: SELECT * FROM docs [WHERE field op value [AND ...]]\n");
-        return;
-    }
-
-    char *rest = strtok(NULL, "");
-    db_condition conds[8];
-    int n = 0;
-    if (rest) {
-        rest = trim(rest);
-        if (*rest) {
-            if (!starts_word(rest, "WHERE")) {
-                printf("expected WHERE\n");
-                return;
-            }
-            char *expr = trim(rest + 5);
-            n = parse_conditions(expr, conds, 8);
-            if (n < 0) {
-                printf("bad condition list\n");
-                return;
-            }
-        }
-    }
-
-    double t0 = db_now_ms();
-    query_result r;
-    db_query_conditions(d, conds, n, false, true, &r);
-    double t1 = db_now_ms();
-    printf("%u matched, %u scanned, %s, %.3f ms\n",
-           r.matched, r.scanned, r.used_index ? "index" : "full scan", t1 - t0);
+    printf("  %s <db-file>              interactive shell\n", prog);
+    printf("  %s bench                  run benchmarks\n", prog);
+    printf("  %s server <port> [db]     start tcp server\n", prog);
+    printf("  %s client <ip> <port>     connect to server\n", prog);
 }
 
 static void run_bench(void) {
@@ -296,6 +120,22 @@ int main(int argc, char **argv) {
         run_bench();
         return 0;
     }
+    if (!strcmp(argv[1], "server")) {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        int port = atoi(argv[2]);
+        const char *path = argc >= 4 ? argv[3] : "cdb.db";
+        return run_server(path, port, 64);
+    }
+    if (!strcmp(argv[1], "client")) {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        return run_client(argv[2], atoi(argv[3]));
+    }
 
     db *d = db_open(argv[1], 64);
     if (!d) {
@@ -309,97 +149,7 @@ int main(int argc, char **argv) {
         printf("cdb> ");
         fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) break;
-        char *cmd = trim(line);
-        if (!*cmd) continue;
-
-        if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) break;
-        if (!strcmp(cmd, "help")) {
-            cmd_help();
-        } else if (!strcmp(cmd, "stats")) {
-            cmd_stats(d);
-        } else if (!strcmp(cmd, "indexes")) {
-            cmd_indexes(d);
-        } else if (!strcmp(cmd, "flush")) {
-            bp_flush(d->bp);
-            printf("flushed\n");
-        } else if (starts_word(cmd, "begin")) {
-            if (db_begin(d) == 0) printf("transaction started\n");
-            else printf("transaction already active\n");
-        } else if (starts_word(cmd, "commit")) {
-            if (db_commit(d) == 0) printf("committed\n");
-            else printf("no active transaction\n");
-        } else if (starts_word(cmd, "rollback")) {
-            if (db_rollback(d) == 0) printf("rolled back\n");
-            else printf("no active transaction\n");
-        } else if (!strcmp(cmd, "vacuum") || !strcmp(cmd, "compact")) {
-            if (bp_in_txn(d->bp)) {
-                printf("commit or rollback first\n");
-            } else {
-                uint32_t before = pager_used_pages(d->pg);
-                db *nd = db_vacuum(d, 64);
-                if (!nd) {
-                    printf("vacuum failed\n");
-                } else {
-                    d = nd;
-                    printf("vacuum done: %u pages -> %u pages\n", before, pager_used_pages(d->pg));
-                }
-            }
-        } else if (!strncmp(cmd, "create index", 12) &&
-                   (cmd[12] == ' ' || cmd[12] == '\t')) {
-            char *field = trim(cmd + 12);
-            if (!*field) {
-                printf("usage: create index <field>\n");
-            } else {
-                int slot = db_create_index(d, field);
-                if (slot < 0) printf("cannot create index on %s\n", field);
-                else printf("index [%d] created on %s\n", slot, field);
-            }
-        } else if (!strncmp(cmd, "drop index", 10) &&
-                   (cmd[10] == ' ' || cmd[10] == '\t')) {
-            char *field = trim(cmd + 10);
-            if (!*field) {
-                printf("usage: drop index <field>\n");
-            } else if (db_drop_index(d, field) == 0) {
-                printf("index dropped on %s\n", field);
-            } else {
-                printf("no index on %s\n", field);
-            }
-        } else if (!strncmp(cmd, "delete", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
-            char *rest = trim(cmd + 6);
-            char *idstr = strtok(rest, " \t");
-            if (!idstr) {
-                printf("usage: delete <id>\n");
-            } else {
-                doc_id id = parse_doc_id(idstr);
-                if (db_delete(d, id) == 0) printf("deleted %u\n", id);
-                else printf("document %u not found\n", id);
-            }
-        } else if (!strncmp(cmd, "update", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
-            char *rest = trim(cmd + 6);
-            char *idstr = strtok(rest, " \t");
-            char *json = strtok(NULL, "");
-            if (!idstr || !json) {
-                printf("usage: update <id> <json>\n");
-            } else {
-                doc_id id = parse_doc_id(idstr);
-                char err[128];
-                doc_id nid = db_update(d, id, trim(json), err, sizeof(err));
-                if (nid == 0) printf("error: %s\n", err);
-                else printf("updated %u -> %u\n", id, nid);
-            }
-        } else if (!strncmp(cmd, "insert", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
-            char *json = trim(cmd + 6);
-            char err[128];
-            doc_id id = db_insert(d, json, err, sizeof(err));
-            if (id == 0) printf("error: %s\n", err);
-            else printf("inserted doc %u\n", id);
-        } else if (!strncmp(cmd, "find", 4) && (cmd[4] == ' ' || cmd[4] == '\t')) {
-            cmd_find(d, trim(cmd + 4));
-        } else if (starts_word(cmd, "select")) {
-            cmd_select(d, cmd);
-        } else {
-            printf("unknown command (type help)\n");
-        }
+        if (!execute_command(&d, line, stdout)) break;
     }
 
     if (bp_in_txn(d->bp)) db_rollback(d);

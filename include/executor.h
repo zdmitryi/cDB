@@ -5,6 +5,8 @@
 #include "storage.h"
 #include "btree.h"
 
+#include <stdio.h>
+
 typedef struct {
     pager *pg;
     buffer_pool *bp;
@@ -27,6 +29,7 @@ typedef struct {
 
 db *db_open(const char *path, uint32_t cache_pages);
 void db_close(db *d);
+void db_set_output(FILE *out);
 doc_id db_insert(db *d, const char *json, char *err, size_t err_len);
 int db_query(db *d, const char *field, const char *op, const char *value,
              bool force_scan, bool print, query_result *res);

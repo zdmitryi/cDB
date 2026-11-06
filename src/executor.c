@@ -8,6 +8,16 @@
 
 static cJSON *resolve_path(cJSON *root, const char *path);
 
+static FILE *g_db_out = NULL;
+
+void db_set_output(FILE *out) {
+    g_db_out = out;
+}
+
+static FILE *db_out(void) {
+    return g_db_out ? g_db_out : stdout;
+}
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -211,7 +221,7 @@ static void scan_cb(doc_id id, const char *json, void *ctx) {
     if (!doc) return;
     if (doc_matches(doc, c->conds, c->nconds)) {
         c->res->matched++;
-        if (c->print) printf("[%u] %s\n", id, json);
+        if (c->print) fprintf(db_out(), "[%u] %s\n", id, json);
     }
     cJSON_Delete(doc);
 }
@@ -225,7 +235,7 @@ static void index_cb(doc_id id, void *ctx) {
     if (!doc) return;
     if (doc_matches(doc, c->conds, c->nconds)) {
         c->res->matched++;
-        if (c->print) printf("[%u] %s\n", id, buf);
+        if (c->print) fprintf(db_out(), "[%u] %s\n", id, buf);
     }
     cJSON_Delete(doc);
 }
@@ -316,7 +326,7 @@ static void all_cb(doc_id id, const char *json, void *ctx) {
     scan_ctx *c = (scan_ctx *)ctx;
     c->res->scanned++;
     c->res->matched++;
-    if (c->print) printf("[%u] %s\n", id, json);
+    if (c->print) fprintf(db_out(), "[%u] %s\n", id, json);
 }
 
 int db_query_all(db *d, bool print, query_result *res) {
