@@ -3,14 +3,74 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+struct bp_lock {
+    CRITICAL_SECTION cs;
+};
+#else
+#include <pthread.h>
+struct bp_lock {
+    pthread_mutex_t m;
+};
+#endif
+
+static bp_lock *bp_lock_create(void) {
+    bp_lock *l = malloc(sizeof(bp_lock));
+    if (!l) return NULL;
+#ifdef _WIN32
+    InitializeCriticalSection(&l->cs);
+#else
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&l->m, &attr);
+    pthread_mutexattr_destroy(&attr);
+#endif
+    return l;
+}
+
+static void bp_lock_destroy(bp_lock *l) {
+    if (!l) return;
+#ifdef _WIN32
+    DeleteCriticalSection(&l->cs);
+#else
+    pthread_mutex_destroy(&l->m);
+#endif
+    free(l);
+}
+
+static void bp_lock_acquire(buffer_pool *bp) {
+    if (!bp || !bp->lock) return;
+#ifdef _WIN32
+    EnterCriticalSection(&bp->lock->cs);
+#else
+    pthread_mutex_lock(&bp->lock->m);
+#endif
+}
+
+static void bp_lock_release(buffer_pool *bp) {
+    if (!bp || !bp->lock) return;
+#ifdef _WIN32
+    LeaveCriticalSection(&bp->lock->cs);
+#else
+    pthread_mutex_unlock(&bp->lock->m);
+#endif
+}
+
 bp_frame *bp_find_frame(buffer_pool *bp, page_id num) {
     if (!bp) return NULL;
+    bp_lock_acquire(bp);
+    bp_frame *found = NULL;
     for (uint32_t i = 0; i < bp->capacity; i++) {
         if (bp->frames[i].valid && bp->frames[i].id == num) {
-            return &bp->frames[i];
+            found = &bp->frames[i];
+            break;
         }
     }
-    return NULL;
+    bp_lock_release(bp);
+    return found;
 }
 
 static void bp_write_out(buffer_pool *bp, page_id id, const uint8_t *data) {
@@ -86,6 +146,12 @@ buffer_pool *bp_create(pager *pg, uint32_t capacity) {
         free(bp);
         return NULL;
     }
+    bp->lock = bp_lock_create();
+    if (!bp->lock) {
+        free(bp->frames);
+        free(bp);
+        return NULL;
+    }
     bp->pg = pg;
     bp->capacity = capacity;
     bp->clock = 0;
@@ -109,28 +175,43 @@ buffer_pool *bp_create(pager *pg, uint32_t capacity) {
 void bp_destroy(buffer_pool *bp) {
     if (!bp) return;
     bp_flush(bp);
+    bp_lock_destroy(bp->lock);
     free(bp->txn);
     free(bp->frames);
     free(bp);
 }
 
 void bp_attach_wal(buffer_pool *bp, wal *w) {
-    if (bp) bp->log = w;
+    if (!bp) return;
+    bp_lock_acquire(bp);
+    bp->log = w;
+    bp_lock_release(bp);
 }
 
 uint8_t *bp_fetch(buffer_pool *bp, page_id num) {
     if (!bp) return NULL;
-    bp_frame *f = bp_find_frame(bp, num);
+    bp_lock_acquire(bp);
+    uint8_t *result = NULL;
+
+    bp_frame *f = NULL;
+    for (uint32_t i = 0; i < bp->capacity; i++) {
+        if (bp->frames[i].valid && bp->frames[i].id == num) {
+            f = &bp->frames[i];
+            break;
+        }
+    }
     if (f) {
         f->last_used = ++bp->clock;
         bp->hits++;
         bp_txn_capture(bp, f);
-        return f->data;
+        result = f->data;
+        goto done;
     }
+
     uint8_t *src = pager_get_page(bp->pg, num);
-    if (!src) return NULL;
+    if (!src) goto done;
     f = bp_evict(bp);
-    if (!f) return NULL;
+    if (!f) goto done;
     memcpy(f->data, src, PAGE_SIZE);
     f->id = num;
     f->valid = true;
@@ -138,19 +219,28 @@ uint8_t *bp_fetch(buffer_pool *bp, page_id num) {
     f->last_used = ++bp->clock;
     bp->misses++;
     bp_txn_capture(bp, f);
-    return f->data;
+    result = f->data;
+
+done:
+    bp_lock_release(bp);
+    return result;
 }
 
 void bp_mark_dirty(buffer_pool *bp, page_id num) {
     if (!bp) return;
-    bp_frame *f = bp_find_frame(bp, num);
-    if (f) {
-        f->dirty = true;
+    bp_lock_acquire(bp);
+    for (uint32_t i = 0; i < bp->capacity; i++) {
+        if (bp->frames[i].valid && bp->frames[i].id == num) {
+            bp->frames[i].dirty = true;
+            break;
+        }
     }
+    bp_lock_release(bp);
 }
 
 void bp_flush(buffer_pool *bp) {
     if (!bp) return;
+    bp_lock_acquire(bp);
 
     uint32_t ndirty = 0;
     for (uint32_t i = 0; i < bp->capacity; i++) {
@@ -185,17 +275,30 @@ void bp_flush(buffer_pool *bp) {
     }
     pager_flush(bp->pg);
     if (bp->log) wal_clear(bp->log);
+
+    bp_lock_release(bp);
 }
 
 int bp_begin(buffer_pool *bp) {
-    if (!bp || bp->in_txn) return -1;
+    if (!bp) return -1;
+    bp_lock_acquire(bp);
+    if (bp->in_txn) {
+        bp_lock_release(bp);
+        return -1;
+    }
     bp->in_txn = true;
     bp->txn_count = 0;
+    bp_lock_release(bp);
     return 0;
 }
 
 int bp_commit(buffer_pool *bp) {
-    if (!bp || !bp->in_txn) return -1;
+    if (!bp) return -1;
+    bp_lock_acquire(bp);
+    if (!bp->in_txn) {
+        bp_lock_release(bp);
+        return -1;
+    }
 
     if (bp->log) {
         uint32_t ndirty = 0;
@@ -204,7 +307,14 @@ int bp_commit(buffer_pool *bp) {
         }
         uint32_t extra = 0;
         for (uint32_t i = 0; i < bp->txn_count; i++) {
-            if (!bp_find_frame(bp, bp->txn[i].id)) extra++;
+            int cached = 0;
+            for (uint32_t j = 0; j < bp->capacity; j++) {
+                if (bp->frames[j].valid && bp->frames[j].id == bp->txn[i].id) {
+                    cached = 1;
+                    break;
+                }
+            }
+            if (!cached) extra++;
         }
         int total = (int)(ndirty + extra);
         if (total > 0) {
@@ -222,7 +332,14 @@ int bp_commit(buffer_pool *bp) {
                 }
                 for (uint32_t i = 0; i < bp->txn_count; i++) {
                     page_id id = bp->txn[i].id;
-                    if (bp_find_frame(bp, id)) continue;
+                    int cached = 0;
+                    for (uint32_t j = 0; j < bp->capacity; j++) {
+                        if (bp->frames[j].valid && bp->frames[j].id == id) {
+                            cached = 1;
+                            break;
+                        }
+                    }
+                    if (cached) continue;
                     uint8_t *src = pager_get_page(bp->pg, id);
                     if (!src) continue;
                     ids[k] = id;
@@ -238,18 +355,30 @@ int bp_commit(buffer_pool *bp) {
 
     bp->in_txn = false;
     bp->txn_count = 0;
+    bp_lock_release(bp);
     return 0;
 }
 
 int bp_rollback(buffer_pool *bp) {
-    if (!bp || !bp->in_txn) return -1;
+    if (!bp) return -1;
+    bp_lock_acquire(bp);
+    if (!bp->in_txn) {
+        bp_lock_release(bp);
+        return -1;
+    }
 
     for (uint32_t i = 0; i < bp->txn_count; i++) {
         bp_txn_page *e = &bp->txn[i];
-        bp_frame *f = bp_find_frame(bp, e->id);
+        bp_frame *f = NULL;
+        for (uint32_t j = 0; j < bp->capacity; j++) {
+            if (bp->frames[j].valid && bp->frames[j].id == e->id) {
+                f = &bp->frames[j];
+                break;
+            }
+        }
         if (f) {
             memcpy(f->data, e->before, PAGE_SIZE);
-            f->dirty = e->was_dirty;
+            f->dirty = true;
             continue;
         }
         uint8_t *dst = pager_get_page(bp->pg, e->id);
@@ -263,11 +392,18 @@ int bp_rollback(buffer_pool *bp) {
         }
     }
 
+    pager_flush(bp->pg);
+
     bp->in_txn = false;
     bp->txn_count = 0;
+    bp_lock_release(bp);
     return 0;
 }
 
 bool bp_in_txn(buffer_pool *bp) {
-    return bp && bp->in_txn;
+    if (!bp) return false;
+    bp_lock_acquire(bp);
+    bool r = bp->in_txn;
+    bp_lock_release(bp);
+    return r;
 }

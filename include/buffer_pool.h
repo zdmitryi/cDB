@@ -19,6 +19,8 @@ typedef struct {
     uint8_t before[PAGE_SIZE];
 } bp_txn_page;
 
+typedef struct bp_lock bp_lock;
+
 typedef struct {
     pager *pg;
     bp_frame *frames;
@@ -32,6 +34,7 @@ typedef struct {
     bp_txn_page *txn;
     uint32_t txn_count;
     uint32_t txn_cap;
+    bp_lock *lock;
 } buffer_pool;
 
 buffer_pool *bp_create(pager *pg, uint32_t capacity);
