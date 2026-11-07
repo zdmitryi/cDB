@@ -35,10 +35,12 @@ static void cmd_help(FILE *out) {
     fprintf(out, "  find name = Ivan\n");
     fprintf(out, "  find all\n");
     fprintf(out, "  SELECT * FROM docs WHERE age > 18 [AND name = Ivan]\n");
+    fprintf(out, "  EXPLAIN SELECT * FROM docs WHERE age > 18\n");
     fprintf(out, "  delete <id>\n");
     fprintf(out, "  update <id> {\"name\": \"Ivan\", \"age\": 21}\n");
     fprintf(out, "  vacuum\n");
     fprintf(out, "  begin / commit / rollback\n");
+    fprintf(out, "  backup <path> / restore <path>\n");
     fprintf(out, "  stats\n");
     fprintf(out, "  flush\n");
     fprintf(out, "  exit\n");
@@ -152,7 +154,7 @@ static int parse_conditions(char *expr, db_condition *conds, int max) {
     return n;
 }
 
-static void cmd_select(db *d, char *cmd, FILE *out) {
+static void cmd_select(db *d, char *cmd, bool explain, FILE *out) {
     char *kw = strtok(cmd, " \t");
     char *star = strtok(NULL, " \t");
     char *from = strtok(NULL, " \t");
@@ -180,6 +182,11 @@ static void cmd_select(db *d, char *cmd, FILE *out) {
                 return;
             }
         }
+    }
+
+    if (explain) {
+        db_explain(d, conds, n, out);
+        return;
     }
 
     double t0 = db_now_ms();
@@ -237,6 +244,30 @@ int execute_command(db **dp, char *cmd, FILE *out) {
                 autocommit_flush(d);
                 fprintf(out, "vacuum done: %u pages -> %u pages\n",
                         before, pager_used_pages(d->pg));
+            }
+        }
+    } else if (!strncmp(cmd, "backup", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
+        char *path = cdb_trim(cmd + 6);
+        if (!*path) {
+            fprintf(out, "usage: backup <path>\n");
+        } else {
+            char err[128];
+            if (db_backup(d, path, err, sizeof(err)) == 0) {
+                fprintf(out, "backup written to %s\n", path);
+            } else {
+                fprintf(out, "backup failed: %s\n", err);
+            }
+        }
+    } else if (!strncmp(cmd, "restore", 7) && (cmd[7] == ' ' || cmd[7] == '\t')) {
+        char *path = cdb_trim(cmd + 7);
+        if (!*path) {
+            fprintf(out, "usage: restore <path>\n");
+        } else {
+            char err[128];
+            if (db_restore(&d, path, 64, err, sizeof(err)) == 0) {
+                fprintf(out, "restored from %s\n", path);
+            } else {
+                fprintf(out, "restore failed: %s\n", err);
             }
         }
     } else if (!strncmp(cmd, "create index", 12) &&
@@ -305,7 +336,11 @@ int execute_command(db **dp, char *cmd, FILE *out) {
     } else if (!strncmp(cmd, "find", 4) && (cmd[4] == ' ' || cmd[4] == '\t')) {
         cmd_find(d, cdb_trim(cmd + 4), out);
     } else if (starts_word(cmd, "select")) {
-        cmd_select(d, cmd, out);
+        cmd_select(d, cmd, false, out);
+    } else if (starts_word(cmd, "explain")) {
+        char *rest = cdb_trim(cmd + 7);
+        if (starts_word(rest, "select")) cmd_select(d, rest, true, out);
+        else fprintf(out, "usage: explain SELECT * FROM docs [WHERE ...]\n");
     } else {
         fprintf(out, "unknown command (type help)\n");
     }

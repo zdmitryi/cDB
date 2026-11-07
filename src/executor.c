@@ -93,6 +93,23 @@ void db_close(db *d) {
     free(d);
 }
 
+static bool validate_indexed_types(db *d, cJSON *root, char *err, size_t err_len) {
+    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+        if (!storage_index_enabled(d->st, i)) continue;
+        char field[CDB_FIELD_LEN];
+        storage_index_field(d->st, i, field, sizeof(field));
+        cJSON *item = resolve_path(root, field);
+        if (!item) continue;
+        if (!cJSON_IsNumber(item)) {
+            if (err && err_len) {
+                snprintf(err, err_len, "Invalid type for indexed field '%s'", field);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     if (err && err_len) err[0] = '\0';
     if (!d || !json) {
@@ -102,6 +119,10 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     cJSON *root = cJSON_Parse(json);
     if (!root) {
         if (err && err_len) snprintf(err, err_len, "invalid json");
+        return 0;
+    }
+    if (!validate_indexed_types(d, root, err, err_len)) {
+        cJSON_Delete(root);
         return 0;
     }
 
@@ -249,6 +270,88 @@ static bool parse_int64(const char *s, int64_t *out) {
     return true;
 }
 
+bool db_plan_query(db *d, const db_condition *conds, int nconds,
+                   bool force_scan, db_plan *plan) {
+    if (!plan) return false;
+    memset(plan, 0, sizeof(*plan));
+    plan->index_slot = -1;
+    plan->index_condition = -1;
+    if (!d || nconds < 0 || (nconds > 0 && !conds) || force_scan) return false;
+
+    for (int i = 0; i < nconds; i++) {
+        int64_t v = 0;
+        if (!parse_int64(conds[i].value, &v)) continue;
+        int s = storage_index_find(d->st, conds[i].field);
+        if (s < 0) continue;
+        const char *op = conds[i].op;
+        int64_t a = 0;
+        int64_t b = 0;
+        bool ok = true;
+        if (!strcmp(op, "=") || !strcmp(op, "==")) {
+            a = v;
+            b = v;
+        } else if (!strcmp(op, ">")) {
+            if (v == INT64_MAX) ok = false;
+            else { a = v + 1; b = INT64_MAX; }
+        } else if (!strcmp(op, ">=")) {
+            a = v;
+            b = INT64_MAX;
+        } else if (!strcmp(op, "<")) {
+            if (v == INT64_MIN) ok = false;
+            else { a = INT64_MIN; b = v - 1; }
+        } else if (!strcmp(op, "<=")) {
+            a = INT64_MIN;
+            b = v;
+        } else {
+            ok = false;
+        }
+        if (!ok) continue;
+
+        plan->used_index = true;
+        plan->index_slot = s;
+        plan->index_condition = i;
+        plan->lo = a;
+        plan->hi = b;
+        storage_index_field(d->st, s, plan->index_field, sizeof(plan->index_field));
+        return true;
+    }
+
+    return false;
+}
+
+static void format_bound(int64_t v, char *out, size_t out_size) {
+    if (v == INT64_MAX) snprintf(out, out_size, "+INF");
+    else if (v == INT64_MIN) snprintf(out, out_size, "-INF");
+    else snprintf(out, out_size, "%lld", (long long)v);
+}
+
+int db_explain(db *d, const db_condition *conds, int nconds, FILE *out) {
+    if (!d || !out || nconds < 0 || (nconds > 0 && !conds)) return -1;
+    db_plan plan;
+    db_plan_query(d, conds, nconds, false, &plan);
+
+    fprintf(out, "Plan:\n");
+    if (plan.used_index) {
+        char lo[32];
+        char hi[32];
+        format_bound(plan.lo, lo, sizeof(lo));
+        format_bound(plan.hi, hi, sizeof(hi));
+        fprintf(out, " -> Index Scan on '%s' (range: %s..%s)\n",
+                plan.index_field, lo, hi);
+    } else if (nconds == 0) {
+        fprintf(out, " -> Full Scan (all documents)\n");
+    } else {
+        fprintf(out, " -> Full Scan\n");
+    }
+
+    for (int i = 0; i < nconds; i++) {
+        if (plan.used_index && i == plan.index_condition) continue;
+        fprintf(out, " -> Filter: %s %s %s\n",
+                conds[i].field, conds[i].op, conds[i].value);
+    }
+    return 0;
+}
+
 int db_query_conditions(db *d, const db_condition *conds, int nconds,
                         bool force_scan, bool print, query_result *res) {
     if (!d || !res || nconds < 0) return -1;
@@ -262,51 +365,11 @@ int db_query_conditions(db *d, const db_condition *conds, int nconds,
     ctx.print = print;
     ctx.res = res;
 
-    int slot = -1;
-    int64_t lo = 0;
-    int64_t hi = 0;
-    bool valid_range = false;
-
-    if (!force_scan) {
-        for (int i = 0; i < nconds; i++) {
-            int64_t v = 0;
-            if (!parse_int64(conds[i].value, &v)) continue;
-            int s = storage_index_find(d->st, conds[i].field);
-            if (s < 0) continue;
-            const char *op = conds[i].op;
-            int64_t a = 0;
-            int64_t b = 0;
-            bool ok = true;
-            if (!strcmp(op, "=") || !strcmp(op, "==")) {
-                a = v;
-                b = v;
-            } else if (!strcmp(op, ">")) {
-                if (v == INT64_MAX) ok = false;
-                else { a = v + 1; b = INT64_MAX; }
-            } else if (!strcmp(op, ">=")) {
-                a = v;
-                b = INT64_MAX;
-            } else if (!strcmp(op, "<")) {
-                if (v == INT64_MIN) ok = false;
-                else { a = INT64_MIN; b = v - 1; }
-            } else if (!strcmp(op, "<=")) {
-                a = INT64_MIN;
-                b = v;
-            } else {
-                ok = false;
-            }
-            if (!ok) continue;
-            slot = s;
-            lo = a;
-            hi = b;
-            valid_range = true;
-            break;
-        }
-    }
-
-    if (valid_range) {
+    db_plan plan;
+    if (db_plan_query(d, conds, nconds, force_scan, &plan)) {
         res->used_index = true;
-        return btree_range(&d->indexes[slot], lo, hi, index_cb, &ctx);
+        return btree_range(&d->indexes[plan.index_slot], plan.lo, plan.hi,
+                           index_cb, &ctx);
     }
 
     return storage_scan(d->st, scan_cb, &ctx);
@@ -412,6 +475,14 @@ doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) 
         if (err && err_len) snprintf(err, err_len, "no database");
         return 0;
     }
+    cJSON *root = cJSON_Parse(json);
+    if (!root) {
+        if (err && err_len) snprintf(err, err_len, "invalid json");
+        return 0;
+    }
+    bool ok = validate_indexed_types(d, root, err, err_len);
+    cJSON_Delete(root);
+    if (!ok) return 0;
     if (storage_is_deleted(d->st, id) != 0) {
         if (err && err_len) snprintf(err, err_len, "document not found");
         return 0;
@@ -485,6 +556,101 @@ db *db_vacuum(db *d, uint32_t cache_pages) {
 uint32_t db_live_count(db *d) {
     if (!d) return 0;
     return storage_live_count(d->st);
+}
+
+int db_backup(db *d, const char *path, char *err, size_t err_len) {
+    if (!d || !path || !*path) {
+        if (err && err_len) snprintf(err, err_len, "invalid backup path");
+        return -1;
+    }
+    if (bp_in_txn(d->bp)) {
+        if (err && err_len) snprintf(err, err_len, "commit or rollback first");
+        return -1;
+    }
+    bp_flush(d->bp);
+    pager_flush(d->pg);
+
+    FILE *dst = fopen(path, "wb");
+    if (!dst) {
+        if (err && err_len) snprintf(err, err_len, "cannot create backup");
+        return -1;
+    }
+    uint32_t used = pager_used_pages(d->pg);
+    size_t bytes = (size_t)used * PAGE_SIZE;
+    size_t written = fwrite(d->pg->base, 1, bytes, dst);
+    if (fclose(dst) != 0 || written != bytes) {
+        remove(path);
+        if (err && err_len) snprintf(err, err_len, "backup write failed");
+        return -1;
+    }
+    return 0;
+}
+
+int db_restore(db **dp, const char *path, uint32_t cache_pages,
+               char *err, size_t err_len) {
+    if (!dp || !*dp || !path || !*path) {
+        if (err && err_len) snprintf(err, err_len, "invalid restore path");
+        return -1;
+    }
+    db *d = *dp;
+    if (bp_in_txn(d->bp)) {
+        if (err && err_len) snprintf(err, err_len, "commit or rollback first");
+        return -1;
+    }
+
+    FILE *src = fopen(path, "rb");
+    if (!src) {
+        if (err && err_len) snprintf(err, err_len, "cannot open backup");
+        return -1;
+    }
+
+    char target[512];
+    snprintf(target, sizeof(target), "%s", d->pg->path);
+    char tmp[560];
+    snprintf(tmp, sizeof(tmp), "%s.restore", target);
+
+    FILE *dst = fopen(tmp, "wb");
+    if (!dst) {
+        fclose(src);
+        if (err && err_len) snprintf(err, err_len, "cannot write restore file");
+        return -1;
+    }
+    char buf[8192];
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        if (fwrite(buf, 1, n, dst) != n) {
+            rc = -1;
+            break;
+        }
+    }
+    if (ferror(src)) rc = -1;
+    fclose(src);
+    if (fclose(dst) != 0) rc = -1;
+    if (rc != 0) {
+        remove(tmp);
+        if (err && err_len) snprintf(err, err_len, "restore write failed");
+        return -1;
+    }
+
+    db_close(d);
+    remove(target);
+    if (rename(tmp, target) != 0) {
+        remove(tmp);
+        *dp = db_open(target, cache_pages);
+        if (err && err_len) snprintf(err, err_len, "cannot replace database");
+        return -1;
+    }
+    char wal_path[580];
+    snprintf(wal_path, sizeof(wal_path), "%s.wal", target);
+    remove(wal_path);
+
+    *dp = db_open(target, cache_pages);
+    if (!*dp) {
+        if (err && err_len) snprintf(err, err_len, "cannot reopen database");
+        return -1;
+    }
+    return 0;
 }
 
 int db_begin(db *d) {

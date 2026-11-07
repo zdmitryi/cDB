@@ -554,6 +554,86 @@ static void test_crash_recovery(void) {
     remove("test_crash.db.wal");
 }
 
+static void test_level1(void) {
+    remove("test_l1.db");
+    remove("test_l1.db.wal");
+    remove("test_l1.bak");
+    db *d = db_open("test_l1.db", 8);
+    check(d != NULL, "l1: opens");
+    check(db_create_index(d, "age") == 0, "l1: index age");
+
+    char err[128];
+    doc_id ivan = db_insert(d, "{\"name\": \"Ivan\", \"age\": 20}", err, sizeof(err));
+    check(ivan != 0, "l1: insert ivan");
+    check(db_insert(d, "{\"name\": \"Anna\", \"age\": 25}", err, sizeof(err)) != 0, "l1: insert anna");
+    check(db_insert(d, "{\"name\": \"Oleg\", \"age\": \"twenty\"}", err, sizeof(err)) == 0,
+          "l1: string in indexed field rejected");
+    check(strstr(err, "Invalid type") != NULL, "l1: type error message");
+
+    check(db_update(d, ivan, "{\"name\": \"Ivan\", \"age\": \"x\"}", err, sizeof(err)) == 0,
+          "l1: update with bad type rejected");
+    check(db_live_count(d) == 2, "l1: failed update keeps doc");
+
+    db_condition conds[2];
+    conds[0].field = "age";
+    conds[0].op = ">";
+    conds[0].value = "18";
+    db_plan plan;
+    check(db_plan_query(d, conds, 1, false, &plan), "l1: plan uses index");
+    check(plan.index_slot == 0 && plan.lo == 19 && plan.hi == INT64_MAX,
+          "l1: plan range 19..+INF");
+
+    FILE *tmp = tmpfile();
+    check(tmp != NULL, "l1: explain buffer");
+    if (tmp) {
+        db_explain(d, conds, 1, tmp);
+        fflush(tmp);
+        rewind(tmp);
+        char text[512];
+        size_t n = fread(text, 1, sizeof(text) - 1, tmp);
+        text[n] = '\0';
+        check(strstr(text, "Index Scan on 'age'") != NULL, "l1: explain index scan");
+        check(strstr(text, "19..+INF") != NULL, "l1: explain range text");
+        fclose(tmp);
+    }
+
+    db_condition filter;
+    filter.field = "name";
+    filter.op = "LIKE";
+    filter.value = "Ann";
+    tmp = tmpfile();
+    if (tmp) {
+        db_explain(d, &filter, 1, tmp);
+        fflush(tmp);
+        rewind(tmp);
+        char text[512];
+        size_t n = fread(text, 1, sizeof(text) - 1, tmp);
+        text[n] = '\0';
+        check(strstr(text, "Full Scan") != NULL, "l1: explain full scan");
+        check(strstr(text, "Filter: name LIKE Ann") != NULL, "l1: explain filter");
+        fclose(tmp);
+    }
+
+    check(db_backup(d, "test_l1.bak", err, sizeof(err)) == 0, "l1: backup");
+    check(db_insert(d, "{\"name\": \"Zoe\", \"age\": 30}", err, sizeof(err)) != 0, "l1: insert after backup");
+    check(db_live_count(d) == 3, "l1: three docs before restore");
+    check(db_restore(&d, "test_l1.bak", 8, err, sizeof(err)) == 0, "l1: restore");
+    check(d != NULL && db_live_count(d) == 2, "l1: restore removes later doc");
+
+    query_result r;
+    db_query(d, "age", ">", "10", false, false, &r);
+    check(r.matched == 2 && r.used_index, "l1: index works after restore");
+
+    db_close(d);
+    d = db_open("test_l1.db", 8);
+    check(d != NULL && db_live_count(d) == 2, "l1: restored db persists");
+    db_close(d);
+
+    remove("test_l1.db");
+    remove("test_l1.db.wal");
+    remove("test_l1.bak");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -570,6 +650,7 @@ int main(void) {
     test_wal_recovery();
     test_transactions();
     test_crash_recovery();
+    test_level1();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;
