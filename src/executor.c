@@ -1,5 +1,6 @@
 #include "executor.h"
 #include "cJSON.h"
+#include "compress.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -577,8 +578,32 @@ int db_backup(db *d, const char *path, char *err, size_t err_len) {
     }
     uint32_t used = pager_used_pages(d->pg);
     size_t bytes = (size_t)used * PAGE_SIZE;
-    size_t written = fwrite(d->pg->base, 1, bytes, dst);
-    if (fclose(dst) != 0 || written != bytes) {
+    bool ok = true;
+
+    if (fwrite("CDBBK1\n", 1, 7, dst) != 7) ok = false;
+    if (ok && fwrite(&used, sizeof(used), 1, dst) != 1) ok = false;
+
+    uint8_t *packed = malloc(rle_bound(PAGE_SIZE));
+    if (!packed) ok = false;
+    for (uint32_t i = 0; ok && i < used; i++) {
+        const uint8_t *page = d->pg->base + (size_t)i * PAGE_SIZE;
+        size_t n = rle_compress(page, PAGE_SIZE, packed, rle_bound(PAGE_SIZE));
+        uint32_t stored = PAGE_SIZE;
+        if (n > 0 && n < PAGE_SIZE) stored = (uint32_t)n;
+        if (fwrite(&stored, sizeof(stored), 1, dst) != 1) {
+            ok = false;
+            break;
+        }
+        if (stored < PAGE_SIZE) {
+            if (fwrite(packed, 1, stored, dst) != stored) ok = false;
+        } else {
+            if (fwrite(page, 1, PAGE_SIZE, dst) != PAGE_SIZE) ok = false;
+        }
+    }
+    free(packed);
+
+    if (fclose(dst) != 0) ok = false;
+    if (!ok || bytes == 0) {
         remove(path);
         if (err && err_len) snprintf(err, err_len, "backup write failed");
         return -1;
@@ -604,6 +629,19 @@ int db_restore(db **dp, const char *path, uint32_t cache_pages,
         return -1;
     }
 
+    char magic[8];
+    if (fread(magic, 1, 7, src) != 7 || memcmp(magic, "CDBBK1\n", 7) != 0) {
+        fclose(src);
+        if (err && err_len) snprintf(err, err_len, "not a backup file");
+        return -1;
+    }
+    uint32_t used = 0;
+    if (fread(&used, sizeof(used), 1, src) != 1 || used == 0 || used > 10000000u) {
+        fclose(src);
+        if (err && err_len) snprintf(err, err_len, "corrupt backup header");
+        return -1;
+    }
+
     char target[512];
     snprintf(target, sizeof(target), "%s", d->pg->path);
     char tmp[560];
@@ -615,18 +653,48 @@ int db_restore(db **dp, const char *path, uint32_t cache_pages,
         if (err && err_len) snprintf(err, err_len, "cannot write restore file");
         return -1;
     }
-    char buf[8192];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
-        if (fwrite(buf, 1, n, dst) != n) {
+
+    size_t bytes = (size_t)used * PAGE_SIZE;
+    uint8_t *raw = malloc(bytes);
+    int rc = raw ? 0 : -1;
+    uint8_t *packed = malloc(PAGE_SIZE);
+    if (!packed) rc = -1;
+
+    for (uint32_t i = 0; rc == 0 && i < used; i++) {
+        uint32_t stored = 0;
+        if (fread(&stored, sizeof(stored), 1, src) != 1 ||
+            stored == 0 || stored > PAGE_SIZE) {
             rc = -1;
             break;
         }
+        uint8_t *page = raw + (size_t)i * PAGE_SIZE;
+        if (stored < PAGE_SIZE) {
+            if (fread(packed, 1, stored, src) != stored ||
+                rle_decompress(packed, stored, page, PAGE_SIZE) != PAGE_SIZE) {
+                rc = -1;
+                break;
+            }
+        } else {
+            if (fread(page, 1, PAGE_SIZE, src) != PAGE_SIZE) {
+                rc = -1;
+                break;
+            }
+        }
     }
-    if (ferror(src)) rc = -1;
+    free(packed);
     fclose(src);
+
+    if (rc == 0) {
+        page0_header *hdr = (page0_header *)raw;
+        if (hdr->magic != CDB_MAGIC || hdr->page_size != PAGE_SIZE ||
+            hdr->used_pages == 0 || hdr->used_pages > used) {
+            rc = -1;
+        }
+    }
+    if (rc == 0 && fwrite(raw, 1, bytes, dst) != bytes) rc = -1;
+    free(raw);
     if (fclose(dst) != 0) rc = -1;
+
     if (rc != 0) {
         remove(tmp);
         if (err && err_len) snprintf(err, err_len, "restore write failed");

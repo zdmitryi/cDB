@@ -5,6 +5,8 @@
 #include <string.h>
 #include <ctype.h>
 
+#include "compress.h"
+
 char *cdb_trim(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
     char *end = s + strlen(s);
@@ -31,6 +33,7 @@ static void cmd_help(FILE *out) {
     fprintf(out, "  create index <field>\n");
     fprintf(out, "  drop index <field>\n");
     fprintf(out, "  indexes\n");
+    fprintf(out, "  compress\n");
     fprintf(out, "  find age > 18\n");
     fprintf(out, "  find name = Ivan\n");
     fprintf(out, "  find all\n");
@@ -68,6 +71,45 @@ static void cmd_stats(db *d, FILE *out) {
 
 static void autocommit_flush(db *d) {
     if (!bp_in_txn(d->bp)) bp_flush(d->bp);
+}
+
+static void cmd_compress(db *d, FILE *out) {
+    uint32_t used = pager_used_pages(d->pg);
+    size_t total = 0;
+    size_t packed = 0;
+    size_t best = 0;
+    size_t worst = 0;
+    uint32_t compressed = 0;
+    uint8_t *buf = malloc(rle_bound(PAGE_SIZE));
+    if (!buf) {
+        fprintf(out, "out of memory\n");
+        return;
+    }
+    for (uint32_t i = 0; i < used; i++) {
+        size_t n = rle_compress(d->pg->base + (size_t)i * PAGE_SIZE, PAGE_SIZE,
+                                buf, rle_bound(PAGE_SIZE));
+        total += PAGE_SIZE;
+        if (n > 0 && n < PAGE_SIZE) {
+            packed += n;
+            compressed++;
+            if (best == 0 || n < best) best = n;
+            if (n > worst) worst = n;
+        } else {
+            packed += PAGE_SIZE;
+            if (worst == 0) worst = PAGE_SIZE;
+        }
+    }
+    free(buf);
+    if (total == 0) {
+        fprintf(out, "empty database\n");
+        return;
+    }
+    double ratio = 100.0 * (1.0 - (double)packed / (double)total);
+    fprintf(out, "pages: %u\n", used);
+    fprintf(out, "compressed pages: %u\n", compressed);
+    fprintf(out, "page image: %zu bytes -> %zu bytes (%.1f%% saved)\n",
+            total, packed, ratio);
+    fprintf(out, "best page: %zu bytes, worst page: %zu bytes\n", best, worst);
 }
 
 static void cmd_indexes(db *d, FILE *out) {
@@ -211,6 +253,8 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         cmd_stats(d, out);
     } else if (!strcmp(cmd, "indexes")) {
         cmd_indexes(d, out);
+    } else if (!strcmp(cmd, "compress")) {
+        cmd_compress(d, out);
     } else if (!strcmp(cmd, "flush")) {
         if (bp_in_txn(d->bp)) {
             fprintf(out, "commit or rollback first\n");

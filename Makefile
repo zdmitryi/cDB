@@ -8,7 +8,7 @@ else
 LDLIBS = -pthread
 endif
 
-CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/executor.c
+CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/executor.c src/compress.c
 APP  = $(CORE) src/commands.c src/server.c
 LIB  = lib/cJSON.c
 

@@ -1,4 +1,5 @@
 #include "wal.h"
+#include "compress.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,9 +11,11 @@
 #include <unistd.h>
 #endif
 
-#define WAL_MAGIC "CDBWAL1\n"
+#define WAL_MAGIC "CDBWAL2\n"
 #define WAL_MAGIC_LEN 8
 #define WAL_COMMIT_PAGE 0xFFFFFFFFu
+#define WAL_PAGE_RAW 0u
+#define WAL_PAGE_RLE 1u
 
 struct wal {
     char path[560];
@@ -90,13 +93,36 @@ void wal_close(wal *w) {
 int wal_log(wal *w, const page_id *pages, uint8_t *const *images, int count) {
     if (!w || !w->fp || count <= 0) return 0;
     if (fseek(w->fp, 0, SEEK_END) != 0) return -1;
+
+    uint8_t *packed = malloc(rle_bound(PAGE_SIZE));
+    if (!packed) return -1;
+
+    bool ok = true;
     for (int i = 0; i < count; i++) {
         uint32_t page = pages[i];
         uint32_t crc = wal_checksum(images[i], PAGE_SIZE);
-        if (fwrite(&page, sizeof(page), 1, w->fp) != 1) return -1;
-        if (fwrite(&crc, sizeof(crc), 1, w->fp) != 1) return -1;
-        if (fwrite(images[i], 1, PAGE_SIZE, w->fp) != PAGE_SIZE) return -1;
+        if (fwrite(&page, sizeof(page), 1, w->fp) != 1) { ok = false; break; }
+        if (fwrite(&crc, sizeof(crc), 1, w->fp) != 1) { ok = false; break; }
+
+        size_t packed_len = rle_compress(images[i], PAGE_SIZE, packed,
+                                         rle_bound(PAGE_SIZE));
+        uint32_t kind = WAL_PAGE_RAW;
+        const uint8_t *payload = images[i];
+        uint32_t payload_len = PAGE_SIZE;
+
+        if (packed_len > 0 && packed_len < PAGE_SIZE) {
+            kind = WAL_PAGE_RLE;
+            payload = packed;
+            payload_len = (uint32_t)packed_len;
+        }
+
+        if (fwrite(&kind, sizeof(kind), 1, w->fp) != 1) { ok = false; break; }
+        if (fwrite(&payload_len, sizeof(payload_len), 1, w->fp) != 1) { ok = false; break; }
+        if (fwrite(payload, 1, payload_len, w->fp) != payload_len) { ok = false; break; }
     }
+    free(packed);
+    if (!ok) return -1;
+
     uint32_t commit = WAL_COMMIT_PAGE;
     uint32_t zero = 0;
     if (fwrite(&commit, sizeof(commit), 1, w->fp) != 1) return -1;
@@ -183,8 +209,23 @@ int wal_recover(wal *w, pager *pg) {
             }
             continue;
         }
+        uint32_t kind = 0;
+        uint32_t payload_len = 0;
+        if (fread(&kind, sizeof(kind), 1, w->fp) != 1) break;
+        if (fread(&payload_len, sizeof(payload_len), 1, w->fp) != 1) break;
+        if (payload_len == 0 || payload_len > PAGE_SIZE) break;
+
+        uint8_t payload[PAGE_SIZE];
+        if (fread(payload, 1, payload_len, w->fp) != payload_len) break;
+
         uint8_t data[PAGE_SIZE];
-        if (fread(data, 1, PAGE_SIZE, w->fp) != PAGE_SIZE) break;
+        if (kind == WAL_PAGE_RLE) {
+            if (rle_decompress(payload, payload_len, data, PAGE_SIZE) != PAGE_SIZE) break;
+        } else if (kind == WAL_PAGE_RAW && payload_len == PAGE_SIZE) {
+            memcpy(data, payload, PAGE_SIZE);
+        } else {
+            break;
+        }
         if (wal_checksum(data, PAGE_SIZE) != crc) break;
         if (page > max_page) max_page = page;
         if (n == cap) {

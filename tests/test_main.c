@@ -7,6 +7,7 @@
 #include "btree.h"
 #include "executor.h"
 #include "wal.h"
+#include "compress.h"
 
 static int failures = 0;
 
@@ -634,6 +635,27 @@ static void test_level1(void) {
     remove("test_l1.bak");
 }
 
+static void test_compression(void) {
+    uint8_t src[PAGE_SIZE];
+    uint8_t packed[PAGE_SIZE];
+    uint8_t back[PAGE_SIZE];
+    size_t cap = rle_bound(PAGE_SIZE);
+
+    memset(src, 0x5A, sizeof(src));
+    size_t n = rle_compress(src, sizeof(src), packed, cap);
+    check(n > 0 && n < 64, "cmp: constant page compresses");
+    check(rle_decompress(packed, n, back, sizeof(back)) == PAGE_SIZE, "cmp: decompress length");
+    check(memcmp(src, back, sizeof(src)) == 0, "cmp: constant roundtrip");
+
+    for (size_t i = 0; i < sizeof(src); i++) src[i] = (uint8_t)(i * 37 + i / 11);
+    n = rle_compress(src, sizeof(src), packed, cap);
+    check(n > 0 && n <= cap, "cmp: mixed page compresses");
+    check(rle_decompress(packed, n, back, sizeof(back)) == PAGE_SIZE, "cmp: mixed length");
+    check(memcmp(src, back, sizeof(src)) == 0, "cmp: mixed roundtrip");
+
+    check(rle_decompress(packed, n, back, 16) == 0, "cmp: small output rejected");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -651,6 +673,7 @@ int main(void) {
     test_transactions();
     test_crash_recovery();
     test_level1();
+    test_compression();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;
