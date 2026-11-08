@@ -4,6 +4,7 @@
 #include "defs.h"
 #include "storage.h"
 #include "btree.h"
+#include "fulltext.h"
 
 #include <stdio.h>
 
@@ -13,6 +14,7 @@ typedef struct {
     storage *st;
     wal *log;
     btree indexes[CDB_MAX_INDEXES];
+    ft_index *ft;
     bool read_only;
     uint32_t max_db_pages;
 } db;
@@ -21,6 +23,7 @@ typedef struct {
     uint32_t scanned;
     uint32_t matched;
     bool used_index;
+    bool used_fts;
 } query_result;
 
 typedef struct {
@@ -31,9 +34,11 @@ typedef struct {
 
 typedef struct {
     bool used_index;
+    bool used_fts;
     int index_slot;
     int index_condition;
     char index_field[CDB_FIELD_LEN];
+    char fts_word[64];
     int64_t lo;
     int64_t hi;
 } db_plan;
@@ -53,6 +58,10 @@ int db_query(db *d, const char *field, const char *op, const char *value,
 int db_query_conditions(db *d, const db_condition *conds, int nconds,
                         bool force_scan, bool print, query_result *res);
 int db_query_all(db *d, bool print, query_result *res);
+void db_fts_rebuild(db *d);
+int db_search_text(db *d, const char *word, bool print, query_result *res);
+uint32_t db_fts_terms(db *d);
+uint32_t db_fts_docs(db *d);
 bool db_plan_query(db *d, const db_condition *conds, int nconds,
                    bool force_scan, db_plan *plan);
 int db_explain(db *d, const db_condition *conds, int nconds, FILE *out);

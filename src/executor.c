@@ -6,8 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <ctype.h>
 
 static cJSON *resolve_path(cJSON *root, const char *path);
+static void fts_rebuild_cb(doc_id id, const char *json, void *ctx);
 
 static FILE *g_db_out = NULL;
 
@@ -92,20 +94,22 @@ db *db_open_limited(const char *path, uint32_t cache_pages,
             d->indexes[i].root = storage_index_root(d->st, i);
         }
     }
+    d->ft = ft_create();
+    if (d->ft) db_fts_rebuild(d);
     return d;
 }
 
 void db_close(db *d) {
     if (!d) return;
     bp_flush(d->bp);
+    ft_destroy(d->ft);
     bp_destroy(d->bp);
     pager_close(d->pg);
     wal_close(d->log);
     free(d);
 }
 
-static bool validate_indexed_types(db *d, cJSON *root, char *err, size_t err_len) {
-    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
+static bool validate_indexed_types(db *d, cJSON *root, char *err, size_t err_len) {    for (int i = 0; i < CDB_MAX_INDEXES; i++) {
         if (!storage_index_enabled(d->st, i)) continue;
         char field[CDB_FIELD_LEN];
         storage_index_field(d->st, i, field, sizeof(field));
@@ -154,6 +158,8 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
         return 0;
     }
     doc_id id = storage_id_from_ptr(dp);
+
+    if (d->ft) ft_index_add(d->ft, id, json);
 
     if (storage_index_count(d->st) == 0) {
         cJSON *child = root->child;
@@ -206,10 +212,41 @@ static cJSON *resolve_path(cJSON *root, const char *path) {
     return cur;
 }
 
+static bool contains_word(const char *haystack, const char *word) {
+    if (!haystack || !word || !*word) return false;
+    size_t wl = strlen(word);
+    const char *p = haystack;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p) && *p != '_') p++;
+        const char *start = p;
+        while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
+        size_t len = (size_t)(p - start);
+        if (len == wl) {
+            size_t i = 0;
+            while (i < wl &&
+                   tolower((unsigned char)start[i]) == tolower((unsigned char)word[i])) {
+                i++;
+            }
+            if (i == wl) return true;
+        }
+    }
+    return false;
+}
+
 static bool eval_item(cJSON *item, const char *op, const char *value) {
     if (!item) return false;
-    if (cJSON_IsBool(item)) {
-        bool v = cJSON_IsTrue(item);
+    if (!strcmp(op, "CONTAINS")) {
+        if (cJSON_IsString(item)) return contains_word(item->valuestring, value);
+        if (cJSON_IsObject(item) || cJSON_IsArray(item)) {
+            for (cJSON *child = item->child; child; child = child->next) {
+                if (cJSON_IsString(child) && contains_word(child->valuestring, value)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (cJSON_IsBool(item)) {        bool v = cJSON_IsTrue(item);
         if (!strcmp(op, "=") || !strcmp(op, "==")) {
             if (!strcmp(value, "true")) return v;
             if (!strcmp(value, "false")) return !v;
@@ -337,6 +374,27 @@ bool db_plan_query(db *d, const db_condition *conds, int nconds,
         return true;
     }
 
+    if (d->ft) {
+        for (int i = 0; i < nconds; i++) {
+            if (strcmp(conds[i].op, "CONTAINS")) continue;
+            const char *value = conds[i].value;
+            if (!value || !value[0]) continue;
+            bool single_token = true;
+            for (const char *p = value; *p; p++) {
+                unsigned char c = (unsigned char)*p;
+                if (!isalnum(c) && c != '_') {
+                    single_token = false;
+                    break;
+                }
+            }
+            if (!single_token) continue;
+            plan->used_fts = true;
+            plan->index_condition = i;
+            snprintf(plan->fts_word, sizeof(plan->fts_word), "%s", value);
+            return false;
+        }
+    }
+
     return false;
 }
 
@@ -359,6 +417,8 @@ int db_explain(db *d, const db_condition *conds, int nconds, FILE *out) {
         format_bound(plan.hi, hi, sizeof(hi));
         fprintf(out, " -> Index Scan on '%s' (range: %s..%s)\n",
                 plan.index_field, lo, hi);
+    } else if (plan.used_fts) {
+        fprintf(out, " -> Full-Text Index Scan on '%s'\n", plan.fts_word);
     } else if (nconds == 0) {
         fprintf(out, " -> Full Scan (all documents)\n");
     } else {
@@ -367,6 +427,7 @@ int db_explain(db *d, const db_condition *conds, int nconds, FILE *out) {
 
     for (int i = 0; i < nconds; i++) {
         if (plan.used_index && i == plan.index_condition) continue;
+        if (plan.used_fts && i == plan.index_condition) continue;
         fprintf(out, " -> Filter: %s %s %s\n",
                 conds[i].field, conds[i].op, conds[i].value);
     }
@@ -391,6 +452,17 @@ int db_query_conditions(db *d, const db_condition *conds, int nconds,
         res->used_index = true;
         return btree_range(&d->indexes[plan.index_slot], plan.lo, plan.hi,
                            index_cb, &ctx);
+    }
+
+    if (plan.used_fts && d->ft) {
+        doc_id *ids = NULL;
+        uint32_t count = 0;
+        if (ft_search(d->ft, plan.fts_word, &ids, &count) == 0) {
+            res->used_fts = true;
+            for (uint32_t i = 0; i < count; i++) index_cb(ids[i], &ctx);
+            free(ids);
+            return 0;
+        }
     }
 
     return storage_scan(d->st, scan_cb, &ctx);
@@ -422,6 +494,46 @@ int db_query_all(db *d, bool print, query_result *res) {
     ctx.print = print;
     ctx.res = res;
     return storage_scan(d->st, all_cb, &ctx);
+}
+
+void db_fts_rebuild(db *d) {
+    if (!d || !d->ft) return;
+    ft_clear(d->ft);
+    storage_scan(d->st, fts_rebuild_cb, d);
+}
+
+static void fts_rebuild_cb(doc_id id, const char *json, void *ctx) {
+    db *d = (db *)ctx;
+    if (d->ft) ft_index_add(d->ft, id, json);
+}
+
+int db_search_text(db *d, const char *word, bool print, query_result *res) {
+    if (!d || !word || !res) return -1;
+    memset(res, 0, sizeof(*res));
+    if (!d->ft) return -1;
+
+    doc_id *ids = NULL;
+    uint32_t count = 0;
+    if (ft_search(d->ft, word, &ids, &count) != 0) return -1;
+
+    for (uint32_t i = 0; i < count; i++) {
+        char buf[PAGE_SIZE];
+        if (storage_get(d->st, ids[i], buf, sizeof(buf)) != 0) continue;
+        res->scanned++;
+        res->matched++;
+        if (print) fprintf(db_out(), "[%u] %s\n", ids[i], buf);
+    }
+    free(ids);
+    res->used_fts = true;
+    return 0;
+}
+
+uint32_t db_fts_terms(db *d) {
+    return d && d->ft ? ft_term_count(d->ft) : 0;
+}
+
+uint32_t db_fts_docs(db *d) {
+    return d && d->ft ? ft_doc_count(d->ft) : 0;
 }
 
 typedef struct {
@@ -488,6 +600,12 @@ int db_index_field(db *d, int slot, char *out, size_t out_size) {
 int db_delete(db *d, doc_id id) {
     if (!d) return -1;
     if (d->read_only) return -1;
+    if (d->ft) {
+        char buf[PAGE_SIZE];
+        if (storage_get(d->st, id, buf, sizeof(buf)) == 0) {
+            ft_index_remove(d->ft, id, buf);
+        }
+    }
     return storage_delete(d->st, id);
 }
 
@@ -512,6 +630,12 @@ doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) 
     if (d->read_only) {
         if (err && err_len) snprintf(err, err_len, "database is read-only");
         return 0;
+    }
+    if (d->ft) {
+        char old[PAGE_SIZE];
+        if (storage_get(d->st, id, old, sizeof(old)) == 0) {
+            ft_index_remove(d->ft, id, old);
+        }
     }
     if (storage_delete(d->st, id) != 0) {
         if (err && err_len) snprintf(err, err_len, "delete failed");

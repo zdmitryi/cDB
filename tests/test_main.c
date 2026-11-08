@@ -809,6 +809,101 @@ static void test_vacuum_lock(void) {
     remove("test_vl.lock");
 }
 
+static void test_fulltext(void) {
+    remove("test_ft.db");
+    remove("test_ft.db.wal");
+    db *d = db_open("test_ft.db", 8);
+    check(d != NULL, "fts: opens");
+
+    char err[128];
+    check(db_insert(d, "{\"title\": \"Quick brown fox\", \"body\": \"the fox jumps\"}", err, sizeof(err)) != 0,
+          "fts: insert fox doc");
+    check(db_insert(d, "{\"title\": \"Lazy dog\", \"body\": \"the dog sleeps in the sun\"}", err, sizeof(err)) != 0,
+          "fts: insert dog doc");
+    check(db_insert(d, "{\"title\": \"fox and hound\", \"body\": \"a classic novel\"}", err, sizeof(err)) != 0,
+          "fts: insert second fox doc");
+
+    query_result r;
+    check(db_search_text(d, "fox", false, &r) == 0, "fts: search fox");
+    check(r.matched == 2, "fts: fox in two docs");
+    check(r.used_fts, "fts: marks full-text usage");
+
+    check(db_search_text(d, "dog", false, &r) == 0, "fts: search dog");
+    check(r.matched == 1, "fts: dog in one doc");
+
+    check(db_search_text(d, "missingword", false, &r) == 0, "fts: search missing");
+    check(r.matched == 0, "fts: missing word matches nothing");
+
+    check(db_fts_terms(d) > 0, "fts: vocabulary populated");
+
+    doc_id first = 65536;
+    check(db_delete(d, first) == 0, "fts: delete fox doc");
+    check(db_search_text(d, "jumps", false, &r) == 0, "fts: search deleted word");
+    check(r.matched == 0, "fts: deleted doc leaves index");
+
+    check(db_search_text(d, "fox", false, &r) == 0, "fts: search fox after delete");
+    check(r.matched == 1, "fts: remaining fox doc found");
+
+    db_close(d);
+
+    d = db_open("test_ft.db", 8);
+    check(d != NULL, "fts: reopen");
+    check(db_search_text(d, "hound", false, &r) == 0, "fts: search after reopen");
+    check(r.matched == 1, "fts: rebuilt index on open");
+    db_close(d);
+
+    remove("test_ft.db");
+    remove("test_ft.db.wal");
+}
+
+static void test_fulltext_contains(void) {
+    remove("test_ftc.db");
+    remove("test_ftc.db.wal");
+    db *d = db_open("test_ftc.db", 8);
+    check(d != NULL, "ftc: opens");
+    char err[128];
+    db_insert(d, "{\"body\": \"the quick brown fox jumps over the lazy dog\"}", err, sizeof(err));
+    db_insert(d, "{\"body\": \"a fox in the woods\"}", err, sizeof(err));
+    db_insert(d, "{\"body\": \"nothing relevant here\"}", err, sizeof(err));
+
+    db_condition c;
+    c.field = "body";
+    c.op = "CONTAINS";
+    c.value = "fox";
+    db_plan plan;
+    db_plan_query(d, &c, 1, false, &plan);
+    check(plan.used_fts, "ftc: plan marks full-text");
+
+    query_result r;
+    db_query_conditions(d, &c, 1, false, false, &r);
+    check(r.matched == 2, "ftc: contains finds both fox docs");
+    check(r.used_fts, "ftc: used inverted index");
+    check(r.scanned == 2, "ftc: only candidates examined");
+
+    c.value = "lazy";
+    db_query_conditions(d, &c, 1, false, false, &r);
+    check(r.matched == 1, "ftc: lazy matches one");
+
+    c.value = "FOX";
+    db_query_conditions(d, &c, 1, false, false, &r);
+    check(r.matched == 2, "ftc: case insensitive");
+
+    FILE *tmp = tmpfile();
+    c.value = "fox";
+    db_explain(d, &c, 1, tmp);
+    fflush(tmp);
+    rewind(tmp);
+    char text[512];
+    size_t n = fread(text, 1, sizeof(text) - 1, tmp);
+    text[n] = '\0';
+    check(strstr(text, "Full-Text Index Scan") != NULL, "ftc: explain shows full-text");
+    fclose(tmp);
+
+    db_close(d);
+    remove("test_ftc.db");
+    remove("test_ftc.db.wal");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -831,6 +926,8 @@ int main(void) {
     test_limits();
     test_limits_restore();
     test_vacuum_lock();
+    test_fulltext();
+    test_fulltext_contains();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

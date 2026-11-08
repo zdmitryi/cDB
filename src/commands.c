@@ -33,6 +33,7 @@ static void cmd_help(FILE *out) {
     fprintf(out, "  create index <field>\n");
     fprintf(out, "  drop index <field>\n");
     fprintf(out, "  indexes\n");
+    fprintf(out, "  search <word>\n");
     fprintf(out, "  compress\n");
     fprintf(out, "  find age > 18\n");
     fprintf(out, "  find name = Ivan\n");
@@ -121,8 +122,10 @@ static void cmd_compress(db *d, FILE *out) {
 
 static void cmd_indexes(db *d, FILE *out) {
     int n = db_index_count(d);
+    fprintf(out, "full-text: %u terms, %u documents\n",
+            db_fts_terms(d), db_fts_docs(d));
     if (n == 0) {
-        fprintf(out, "no indexes\n");
+        fprintf(out, "no btree indexes\n");
         return;
     }
     for (int i = 0; i < CDB_MAX_INDEXES; i++) {
@@ -131,6 +134,21 @@ static void cmd_indexes(db *d, FILE *out) {
             fprintf(out, "[%d] %s\n", i, name);
         }
     }
+}
+
+static void cmd_search(db *d, char *args, FILE *out) {
+    char *word = cdb_trim(args ? args : "");
+    if (!*word) {
+        fprintf(out, "usage: search <word>\n");
+        return;
+    }
+    double t0 = db_now_ms();
+    query_result r;
+    db_set_output(out);
+    db_search_text(d, word, true, &r);
+    double t1 = db_now_ms();
+    fprintf(out, "%u matched, %u scanned, full-text index, %.3f ms\n",
+            r.matched, r.scanned, t1 - t0);
 }
 
 static void cmd_find(db *d, char *args, FILE *out) {
@@ -243,8 +261,10 @@ static void cmd_select(db *d, char *cmd, bool explain, FILE *out) {
     db_set_output(out);
     db_query_conditions(d, conds, n, false, true, &r);
     double t1 = db_now_ms();
+    const char *mode = r.used_index ? "index"
+                     : (r.used_fts ? "full-text index" : "full scan");
     fprintf(out, "%u matched, %u scanned, %s, %.3f ms\n",
-            r.matched, r.scanned, r.used_index ? "index" : "full scan", t1 - t0);
+            r.matched, r.scanned, mode, t1 - t0);
 }
 
 int execute_command(db **dp, char *cmd, FILE *out) {
@@ -260,6 +280,9 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         cmd_stats(d, out);
     } else if (!strcmp(cmd, "indexes")) {
         cmd_indexes(d, out);
+    } else if (starts_word(cmd, "search")) {
+        char *rest = cdb_trim(cmd + 6);
+        cmd_search(d, rest, out);
     } else if (!strcmp(cmd, "compress")) {
         cmd_compress(d, out);
     } else if (!strncmp(cmd, "maxdb", 5) && (cmd[5] == ' ' || cmd[5] == '\t')) {
