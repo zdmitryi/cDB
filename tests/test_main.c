@@ -8,6 +8,14 @@
 #include "executor.h"
 #include "wal.h"
 #include "compress.h"
+#include "vacuum.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 static int failures = 0;
 
@@ -635,8 +643,7 @@ static void test_level1(void) {
     remove("test_l1.bak");
 }
 
-static void test_compression(void) {
-    uint8_t src[PAGE_SIZE];
+static void test_compression(void) {    uint8_t src[PAGE_SIZE];
     uint8_t packed[PAGE_SIZE];
     uint8_t back[PAGE_SIZE];
     size_t cap = rle_bound(PAGE_SIZE);
@@ -654,6 +661,152 @@ static void test_compression(void) {
     check(memcmp(src, back, sizeof(src)) == 0, "cmp: mixed roundtrip");
 
     check(rle_decompress(packed, n, back, 16) == 0, "cmp: small output rejected");
+}
+
+static void test_vacuum_daemon(void) {
+    remove("test_vd.db");
+    remove("test_vd.db.wal");
+    db *d = db_open("test_vd.db", 8);
+    check(d != NULL, "vdaemon: opens");
+    db_create_index(d, "age");
+
+    char err[128];
+    for (int i = 0; i < 20; i++) {
+        char json[96];
+        snprintf(json, sizeof(json), "{\"name\": \"u%d\", \"age\": %d}", i, i);
+        db_insert(d, json, err, sizeof(err));
+    }
+    doc_ptr p;
+    p.page = 1;
+    p.slot = 0;
+    for (int i = 0; i < 10; i++) {
+        db_delete(d, storage_id_from_ptr((doc_ptr){p.page, (uint16_t)i}));
+    }
+    uint32_t total_before = storage_doc_count(d->st);
+    uint32_t live_before = db_live_count(d);
+    check(total_before == 20 && live_before == 10, "vdaemon: half deleted");
+
+    FILE *log = tmpfile();
+    vacuum_daemon *vd = vacuum_start(&d, "test_vd.lock", log, 100, 20, 8,
+                                     NULL, NULL, NULL);
+    check(vd != NULL, "vdaemon: starts");
+    if (vd) {
+        vacuum_trigger(vd);
+#ifdef _WIN32
+        for (int i = 0; i < 100 && vacuum_runs(vd) == 0; i++) Sleep(50);
+#else
+        for (int i = 0; i < 100 && vacuum_runs(vd) == 0; i++) usleep(50 * 1000);
+#endif
+        check(vacuum_runs(vd) == 1, "vdaemon: ran once");
+        check(db_live_count(d) == 10, "vdaemon: live docs preserved");
+        check(storage_doc_count(d->st) == 10, "vdaemon: tombstones gone");
+
+        query_result r;
+        db_query(d, "age", ">=", "10", false, false, &r);
+        check(r.matched == 10 && r.used_index, "vdaemon: index rebuilt");
+
+        vacuum_stop(vd);
+    }
+    if (log) fclose(log);
+    db_close(d);
+    remove("test_vd.db");
+    remove("test_vd.db.wal");
+    remove("test_vd.lock");
+}
+
+static void test_limits(void) {
+    remove("test_lim.db");
+    remove("test_lim.db.wal");
+    db *d = db_open_limited("test_lim.db", 64, 4, 5);
+    check(d != NULL, "lim: opens");
+    check(d->bp->capacity <= 4, "lim: cache clamped");
+
+    char err[128];
+    int accepted = 0;
+    for (int i = 0; i < 200; i++) {
+        char json[96];
+        snprintf(json, sizeof(json), "{\"name\": \"doc_%d\", \"age\": %d}", i, i);
+        if (db_insert(d, json, err, sizeof(err)) != 0) accepted++;
+        else if (strstr(err, "size limit") == NULL) break;
+    }
+    check(accepted > 0, "lim: some inserts accepted");
+    check(pager_used_pages(d->pg) <= 5, "lim: page count capped");
+    snprintf(err, sizeof(err), "%s", "");
+    check(db_insert(d, "{\"name\": \"overflow\", \"age\": 1}", err, sizeof(err)) == 0,
+          "lim: insert rejected at limit");
+    check(strstr(err, "size limit") != NULL, "lim: limit error message");
+
+    db_set_max_db_pages(d, 0);
+    check(db_insert(d, "{\"name\": \"after\", \"age\": 2}", err, sizeof(err)) != 0,
+          "lim: insert allowed after limit removed");
+
+    db_set_read_only(d, true);
+    check(db_is_read_only(d), "lim: read-only flag set");
+    check(db_insert(d, "{\"name\": \"ro\", \"age\": 3}", err, sizeof(err)) == 0,
+          "lim: read-only rejects insert");
+    check(strstr(err, "read-only") != NULL, "lim: read-only error message");
+    check(db_delete(d, 65536) != 0, "lim: read-only rejects delete");
+
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched > 0, "lim: read-only still serves selects");
+
+    db_close(d);
+    remove("test_lim.db");
+    remove("test_lim.db.wal");
+}
+
+static void test_limits_restore(void) {
+    remove("test_lr.db");
+    remove("test_lr.db.wal");
+    remove("test_lr.bak");
+    db *d = db_open_limited("test_lr.db", 8, 8, 0);
+    check(d != NULL, "limr: opens");
+    char err[128];
+    check(db_insert(d, "{\"name\": \"a\", \"age\": 1}", err, sizeof(err)) != 0, "limr: insert");
+    db_set_max_db_pages(d, 7);
+    check(db_backup(d, "test_lr.bak", err, sizeof(err)) == 0, "limr: backup");
+    db_set_read_only(d, true);
+    check(db_restore(&d, "test_lr.bak", 8, err, sizeof(err)) == 0, "limr: restore");
+    check(d != NULL && db_is_read_only(d), "limr: read-only survives restore");
+    check(db_max_db_pages(d) == 7, "limr: size limit survives restore");
+    check(db_insert(d, "{\"name\": \"b\", \"age\": 2}", err, sizeof(err)) == 0,
+          "limr: still read-only after restore");
+    db_close(d);
+    remove("test_lr.db");
+    remove("test_lr.db.wal");
+    remove("test_lr.bak");
+}
+
+static void test_vacuum_lock(void) {
+    remove("test_vl.db");
+    remove("test_vl.db.wal");
+    remove("test_vl.lock");
+    db *d = db_open("test_vl.db", 8);
+    check(d != NULL, "vlock: opens");
+    FILE *log = tmpfile();
+    vacuum_daemon *first = vacuum_start(&d, "test_vl.lock", log, 100000, 20, 8,
+                                        NULL, NULL, NULL);
+    check(first != NULL, "vlock: first daemon starts");
+    vacuum_daemon *second = vacuum_start(&d, "test_vl.lock", log, 100000, 20, 8,
+                                         NULL, NULL, NULL);
+    check(second == NULL, "vlock: second daemon refused");
+    if (first) vacuum_stop(first);
+#ifdef _WIN32
+    check(GetFileAttributesA("test_vl.lock") == INVALID_FILE_ATTRIBUTES,
+          "vlock: lock file removed on stop");
+#else
+    check(access("test_vl.lock", F_OK) != 0, "vlock: lock file removed on stop");
+#endif
+    vacuum_daemon *third = vacuum_start(&d, "test_vl.lock", log, 100000, 20, 8,
+                                        NULL, NULL, NULL);
+    check(third != NULL, "vlock: restart after stop works");
+    if (third) vacuum_stop(third);
+    if (log) fclose(log);
+    db_close(d);
+    remove("test_vl.db");
+    remove("test_vl.db.wal");
+    remove("test_vl.lock");
 }
 
 int main(void) {
@@ -674,6 +827,10 @@ int main(void) {
     test_crash_recovery();
     test_level1();
     test_compression();
+    test_vacuum_daemon();
+    test_limits();
+    test_limits_restore();
+    test_vacuum_lock();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

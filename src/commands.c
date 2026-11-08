@@ -44,6 +44,7 @@ static void cmd_help(FILE *out) {
     fprintf(out, "  vacuum\n");
     fprintf(out, "  begin / commit / rollback\n");
     fprintf(out, "  backup <path> / restore <path>\n");
+    fprintf(out, "  maxdb <pages> | maxdb off\n");
     fprintf(out, "  stats\n");
     fprintf(out, "  flush\n");
     fprintf(out, "  exit\n");
@@ -57,6 +58,12 @@ static void cmd_stats(db *d, FILE *out) {
         if (db_index_field(d, i, name, sizeof(name)) == 0) {
             fprintf(out, "  [%d] %s\n", i, name);
         }
+    }
+    fprintf(out, "mode: %s\n", db_is_read_only(d) ? "read-only" : "read-write");
+    if (db_max_db_pages(d) > 0) {
+        fprintf(out, "db size limit: %u pages\n", db_max_db_pages(d));
+    } else {
+        fprintf(out, "db size limit: none\n");
     }
     fprintf(out, "buffer pool: %u pages, hits %llu, misses %llu, evictions %llu\n",
             d->bp->capacity,
@@ -255,6 +262,21 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         cmd_indexes(d, out);
     } else if (!strcmp(cmd, "compress")) {
         cmd_compress(d, out);
+    } else if (!strncmp(cmd, "maxdb", 5) && (cmd[5] == ' ' || cmd[5] == '\t')) {
+        char *arg = cdb_trim(cmd + 5);
+        if (!strcmp(arg, "off") || !strcmp(arg, "0")) {
+            db_set_max_db_pages(d, 0);
+            fprintf(out, "db size limit removed\n");
+        } else {
+            char *end = NULL;
+            unsigned long v = strtoul(arg, &end, 10);
+            if (!end || *end != '\0' || v == 0) {
+                fprintf(out, "usage: maxdb <pages> | maxdb off\n");
+            } else {
+                db_set_max_db_pages(d, (uint32_t)v);
+                fprintf(out, "db size limit set to %lu pages\n", v);
+            }
+        }
     } else if (!strcmp(cmd, "flush")) {
         if (bp_in_txn(d->bp)) {
             fprintf(out, "commit or rollback first\n");
@@ -263,8 +285,13 @@ int execute_command(db **dp, char *cmd, FILE *out) {
             fprintf(out, "flushed\n");
         }
     } else if (starts_word(cmd, "begin")) {
-        if (db_begin(d) == 0) fprintf(out, "transaction started\n");
-        else fprintf(out, "transaction already active\n");
+        if (db_is_read_only(d)) {
+            fprintf(out, "database is read-only\n");
+        } else if (db_begin(d) == 0) {
+            fprintf(out, "transaction started\n");
+        } else {
+            fprintf(out, "transaction already active\n");
+        }
     } else if (starts_word(cmd, "commit")) {
         if (db_commit(d) == 0) {
             fprintf(out, "committed\n");
@@ -278,6 +305,8 @@ int execute_command(db **dp, char *cmd, FILE *out) {
     } else if (!strcmp(cmd, "vacuum") || !strcmp(cmd, "compact")) {
         if (bp_in_txn(d->bp)) {
             fprintf(out, "commit or rollback first\n");
+        } else if (db_is_read_only(d)) {
+            fprintf(out, "database is read-only\n");
         } else {
             uint32_t before = pager_used_pages(d->pg);
             db *nd = db_vacuum(d, 64);
@@ -306,6 +335,8 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         char *path = cdb_trim(cmd + 7);
         if (!*path) {
             fprintf(out, "usage: restore <path>\n");
+        } else if (db_is_read_only(d)) {
+            fprintf(out, "database is read-only\n");
         } else {
             char err[128];
             if (db_restore(&d, path, 64, err, sizeof(err)) == 0) {
@@ -316,27 +347,36 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         }
     } else if (!strncmp(cmd, "create index", 12) &&
                (cmd[12] == ' ' || cmd[12] == '\t')) {
-        char *field = cdb_trim(cmd + 12);
-        if (!*field) {
-            fprintf(out, "usage: create index <field>\n");
+        if (db_is_read_only(d)) {
+            fprintf(out, "database is read-only\n");
         } else {
-            int slot = db_create_index(d, field);
-            if (slot < 0) fprintf(out, "cannot create index on %s\n", field);
-            else {
-                autocommit_flush(d);
-                fprintf(out, "index [%d] created on %s\n", slot, field);
+            char *field = cdb_trim(cmd + 12);
+            if (!*field) {
+                fprintf(out, "usage: create index <field>\n");
+            } else {
+                int slot = db_create_index(d, field);
+                if (slot < 0) {
+                    fprintf(out, "cannot create index on %s\n", field);
+                } else {
+                    autocommit_flush(d);
+                    fprintf(out, "index [%d] created on %s\n", slot, field);
+                }
             }
         }
     } else if (!strncmp(cmd, "drop index", 10) &&
                (cmd[10] == ' ' || cmd[10] == '\t')) {
-        char *field = cdb_trim(cmd + 10);
-        if (!*field) {
-            fprintf(out, "usage: drop index <field>\n");
-        } else if (db_drop_index(d, field) == 0) {
-            autocommit_flush(d);
-            fprintf(out, "index dropped on %s\n", field);
+        if (db_is_read_only(d)) {
+            fprintf(out, "database is read-only\n");
         } else {
-            fprintf(out, "no index on %s\n", field);
+            char *field = cdb_trim(cmd + 10);
+            if (!*field) {
+                fprintf(out, "usage: drop index <field>\n");
+            } else if (db_drop_index(d, field) == 0) {
+                autocommit_flush(d);
+                fprintf(out, "index dropped on %s\n", field);
+            } else {
+                fprintf(out, "no index on %s\n", field);
+            }
         }
     } else if (!strncmp(cmd, "delete", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {
         char *rest = cdb_trim(cmd + 6);

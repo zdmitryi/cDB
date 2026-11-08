@@ -1,19 +1,68 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "executor.h"
+#include "vacuum.h"
 #include "commands.h"
 #include "server.h"
 
 static void print_usage(const char *prog) {
     printf("usage:\n");
-    printf("  %s <db-file>              interactive shell\n", prog);
+    printf("  %s <db-file> [--max-cache N] [--max-db N] [--slave]\n", prog);
     printf("  %s bench                  run benchmarks\n", prog);
-    printf("  %s server <port> [db]     start tcp server\n", prog);
+    printf("  %s server <port> [db] [--max-cache N] [--max-db N] [--slave]\n", prog);
     printf("  %s client <ip> <port>     connect to server\n", prog);
 }
 
+typedef struct {
+    uint32_t cache_pages;
+    uint32_t max_cache_pages;
+    uint32_t max_db_pages;
+    bool read_only;
+} launch_options;
+
+static bool parse_u32_arg(const char *s, uint32_t *out) {
+    if (!s || !*s) return false;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (!end || *end != '\0' || v == 0 || v > 0xFFFFFFFFul) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_launch_options(int argc, char **argv, int start,
+                                 launch_options *opts) {
+    opts->cache_pages = 64;
+    opts->max_cache_pages = CDB_DEFAULT_MAX_CACHE;
+    opts->max_db_pages = CDB_DEFAULT_MAX_DB_PAGES;
+    opts->read_only = false;
+
+    for (int i = start; i < argc; i++) {
+        if (!strcmp(argv[i], "--slave") || !strcmp(argv[i], "--read-only")) {
+            opts->read_only = true;
+        } else if (!strcmp(argv[i], "--max-cache")) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[++i], &opts->max_cache_pages)) {
+                printf("--max-cache needs a positive page count\n");
+                return false;
+            }
+        } else if (!strcmp(argv[i], "--max-db")) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[++i], &opts->max_db_pages)) {
+                printf("--max-db needs a positive page count\n");
+                return false;
+            }
+        } else {
+            printf("unknown option: %s\n", argv[i]);
+            return false;
+        }
+    }
+
+    if (opts->max_cache_pages > 0 && opts->cache_pages > opts->max_cache_pages) {
+        opts->cache_pages = opts->max_cache_pages;
+    }
+    return true;
+}
 static void run_bench(void) {
     const int N = 10000;
     const int REPS = 200;
@@ -127,7 +176,13 @@ int main(int argc, char **argv) {
         }
         int port = atoi(argv[2]);
         const char *path = argc >= 4 ? argv[3] : "cdb.db";
-        return run_server(path, port, 64);
+        launch_options opts;
+        if (!parse_launch_options(argc, argv, 4, &opts)) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        return run_server_ex(path, port, opts.cache_pages, opts.max_cache_pages,
+                             opts.max_db_pages, opts.read_only);
     }
     if (!strcmp(argv[1], "client")) {
         if (argc < 4) {
@@ -137,10 +192,31 @@ int main(int argc, char **argv) {
         return run_client(argv[2], atoi(argv[3]));
     }
 
-    db *d = db_open(argv[1], 64);
+    launch_options opts;
+    if (!parse_launch_options(argc, argv, 2, &opts)) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    db *d = db_open_limited(argv[1], opts.cache_pages, opts.max_cache_pages,
+                            opts.max_db_pages);
     if (!d) {
         printf("cannot open %s\n", argv[1]);
         return 1;
+    }
+    if (opts.read_only) db_set_read_only(d, true);
+
+    char lock_path[560];
+    snprintf(lock_path, sizeof(lock_path), "%s.vacuum.lock", argv[1]);
+    vacuum_daemon *vd = NULL;
+    if (!opts.read_only) {
+        vd = vacuum_start(&d, lock_path, stdout, 300000, 20, opts.cache_pages,
+                          NULL, NULL, NULL);
+        if (vd) {
+            printf("background vacuum active (every 5 min, 20%% dead)\n");
+        } else {
+            printf("background vacuum already running for this database\n");
+        }
     }
 
     char line[8192];
@@ -152,7 +228,9 @@ int main(int argc, char **argv) {
         if (!execute_command(&d, line, stdout)) break;
     }
 
+    vacuum_stop(vd);
     if (bp_in_txn(d->bp)) db_rollback(d);
+    if (!opts.read_only) remove(lock_path);
     db_close(d);
     return 0;
 }

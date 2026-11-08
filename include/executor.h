@@ -13,6 +13,8 @@ typedef struct {
     storage *st;
     wal *log;
     btree indexes[CDB_MAX_INDEXES];
+    bool read_only;
+    uint32_t max_db_pages;
 } db;
 
 typedef struct {
@@ -37,6 +39,12 @@ typedef struct {
 } db_plan;
 
 db *db_open(const char *path, uint32_t cache_pages);
+db *db_open_limited(const char *path, uint32_t cache_pages,
+                     uint32_t max_cache_pages, uint32_t max_db_pages);
+void db_set_read_only(db *d, bool read_only);
+bool db_is_read_only(db *d);
+void db_set_max_db_pages(db *d, uint32_t max_pages);
+uint32_t db_max_db_pages(db *d);
 void db_close(db *d);
 void db_set_output(FILE *out);
 doc_id db_insert(db *d, const char *json, char *err, size_t err_len);

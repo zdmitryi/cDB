@@ -1,5 +1,6 @@
 #include "server.h"
 #include "commands.h"
+#include "vacuum.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,16 @@ static void cmd_lock_init(void) {}
 static void cmd_lock_enter(void) { pthread_mutex_lock(&g_cmd_lock); }
 static void cmd_lock_leave(void) { pthread_mutex_unlock(&g_cmd_lock); }
 #endif
+
+static void vacuum_lock(void *ctx) {
+    (void)ctx;
+    cmd_lock_enter();
+}
+
+static void vacuum_unlock(void *ctx) {
+    (void)ctx;
+    cmd_lock_leave();
+}
 
 static int sock_startup(void) {
 #ifdef _WIN32
@@ -172,6 +183,13 @@ static void *client_thread(void *arg)
 }
 
 int run_server(const char *db_path, int port, uint32_t cache_pages) {
+    return run_server_ex(db_path, port, cache_pages, CDB_DEFAULT_MAX_CACHE,
+                         CDB_DEFAULT_MAX_DB_PAGES, false);
+}
+
+int run_server_ex(const char *db_path, int port, uint32_t cache_pages,
+                  uint32_t max_cache_pages, uint32_t max_db_pages,
+                  bool read_only) {
     if (!db_path || port <= 0 || port > 65535) {
         printf("invalid server arguments\n");
         return 1;
@@ -181,13 +199,27 @@ int run_server(const char *db_path, int port, uint32_t cache_pages) {
         return 1;
     }
 
-    g_db = db_open(db_path, cache_pages);
+    g_db = db_open_limited(db_path, cache_pages, max_cache_pages, max_db_pages);
     if (!g_db) {
         printf("cannot open %s\n", db_path);
         sock_cleanup();
         return 1;
     }
+    if (read_only) db_set_read_only(g_db, true);
     cmd_lock_init();
+
+    char lock_path[560];
+    snprintf(lock_path, sizeof(lock_path), "%s.vacuum.lock", db_path);
+    vacuum_daemon *vd = NULL;
+    if (!read_only) {
+        vd = vacuum_start(&g_db, lock_path, stdout, 300000, 20, cache_pages,
+                          vacuum_lock, vacuum_unlock, NULL);
+        if (vd) {
+            printf("background vacuum active (every 5 min, 20%% dead)\n");
+        } else {
+            printf("background vacuum already running for this database\n");
+        }
+    }
 
     sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == SOCK_INVALID) {
@@ -242,6 +274,8 @@ int run_server(const char *db_path, int port, uint32_t cache_pages) {
     }
 
     sock_close(listener);
+    vacuum_stop(vd);
+    if (!read_only) remove(lock_path);
     db_close(g_db);
     sock_cleanup();
     return 0;

@@ -45,9 +45,19 @@ double db_now_ms(void) {
 }
 
 db *db_open(const char *path, uint32_t cache_pages) {
+    return db_open_limited(path, cache_pages, 0, 0);
+}
+
+db *db_open_limited(const char *path, uint32_t cache_pages,
+                    uint32_t max_cache_pages, uint32_t max_db_pages) {
     if (!path) return NULL;
+    if (max_cache_pages > 0 && cache_pages > max_cache_pages) {
+        cache_pages = max_cache_pages;
+    }
+    if (cache_pages == 0) cache_pages = 1;
     db *d = calloc(1, sizeof(db));
     if (!d) return NULL;
+    d->max_db_pages = max_db_pages;
     d->pg = pager_open(path);
     if (!d->pg) {
         free(d);
@@ -124,6 +134,16 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
     }
     if (!validate_indexed_types(d, root, err, err_len)) {
         cJSON_Delete(root);
+        return 0;
+    }
+    if (d->read_only) {
+        cJSON_Delete(root);
+        if (err && err_len) snprintf(err, err_len, "database is read-only");
+        return 0;
+    }
+    if (d->max_db_pages > 0 && pager_used_pages(d->pg) >= d->max_db_pages) {
+        cJSON_Delete(root);
+        if (err && err_len) snprintf(err, err_len, "database size limit reached");
         return 0;
     }
 
@@ -467,6 +487,7 @@ int db_index_field(db *d, int slot, char *out, size_t out_size) {
 
 int db_delete(db *d, doc_id id) {
     if (!d) return -1;
+    if (d->read_only) return -1;
     return storage_delete(d->st, id);
 }
 
@@ -486,6 +507,10 @@ doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) 
     if (!ok) return 0;
     if (storage_is_deleted(d->st, id) != 0) {
         if (err && err_len) snprintf(err, err_len, "document not found");
+        return 0;
+    }
+    if (d->read_only) {
+        if (err && err_len) snprintf(err, err_len, "database is read-only");
         return 0;
     }
     if (storage_delete(d->st, id) != 0) {
@@ -557,6 +582,22 @@ db *db_vacuum(db *d, uint32_t cache_pages) {
 uint32_t db_live_count(db *d) {
     if (!d) return 0;
     return storage_live_count(d->st);
+}
+
+void db_set_read_only(db *d, bool read_only) {
+    if (d) d->read_only = read_only;
+}
+
+bool db_is_read_only(db *d) {
+    return d && d->read_only;
+}
+
+void db_set_max_db_pages(db *d, uint32_t max_pages) {
+    if (d) d->max_db_pages = max_pages;
+}
+
+uint32_t db_max_db_pages(db *d) {
+    return d ? d->max_db_pages : 0;
 }
 
 int db_backup(db *d, const char *path, char *err, size_t err_len) {
@@ -701,11 +742,16 @@ int db_restore(db **dp, const char *path, uint32_t cache_pages,
         return -1;
     }
 
+    bool read_only = d->read_only;
+    uint32_t max_pages = d->max_db_pages;
+    uint32_t cache_cap = d->bp->capacity;
+
     db_close(d);
     remove(target);
     if (rename(tmp, target) != 0) {
         remove(tmp);
-        *dp = db_open(target, cache_pages);
+        *dp = db_open_limited(target, cache_cap, 0, max_pages);
+        if (*dp) db_set_read_only(*dp, read_only);
         if (err && err_len) snprintf(err, err_len, "cannot replace database");
         return -1;
     }
@@ -713,11 +759,13 @@ int db_restore(db **dp, const char *path, uint32_t cache_pages,
     snprintf(wal_path, sizeof(wal_path), "%s.wal", target);
     remove(wal_path);
 
-    *dp = db_open(target, cache_pages);
+    *dp = db_open_limited(target, cache_cap, 0, max_pages);
     if (!*dp) {
         if (err && err_len) snprintf(err, err_len, "cannot reopen database");
         return -1;
     }
+    db_set_read_only(*dp, read_only);
+    (void)cache_pages;
     return 0;
 }
 
