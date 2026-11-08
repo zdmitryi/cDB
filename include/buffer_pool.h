@@ -10,6 +10,8 @@ typedef struct {
     bool valid;
     bool dirty;
     uint64_t last_used;
+    uint64_t prev_used;
+    uint32_t ref_count;
     uint8_t data[PAGE_SIZE];
 } bp_frame;
 
@@ -29,6 +31,7 @@ typedef struct {
     uint64_t hits;
     uint64_t misses;
     uint64_t evictions;
+    uint64_t k2_promotions;
     wal *log;
     bool in_txn;
     bp_txn_page *txn;

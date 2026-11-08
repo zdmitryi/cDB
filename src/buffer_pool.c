@@ -105,6 +105,26 @@ static void bp_txn_capture(buffer_pool *bp, bp_frame *f) {
     memcpy(e->before, f->data, PAGE_SIZE);
 }
 
+static bp_frame *bp_pick_cold(buffer_pool *bp) {
+    bp_frame *victim = NULL;
+    for (uint32_t i = 0; i < bp->capacity; i++) {
+        bp_frame *f = &bp->frames[i];
+        if (f->ref_count >= 2) continue;
+        if (!victim || f->last_used < victim->last_used) victim = f;
+    }
+    return victim;
+}
+
+static bp_frame *bp_pick_oldest(buffer_pool *bp) {
+    bp_frame *victim = &bp->frames[0];
+    for (uint32_t i = 1; i < bp->capacity; i++) {
+        if (bp->frames[i].last_used < victim->last_used) {
+            victim = &bp->frames[i];
+        }
+    }
+    return victim;
+}
+
 static bp_frame *bp_evict(buffer_pool *bp) {
     bp_frame *victim = NULL;
     for (uint32_t i = 0; i < bp->capacity; i++) {
@@ -114,12 +134,14 @@ static bp_frame *bp_evict(buffer_pool *bp) {
         }
     }
     if (!victim) {
-        victim = &bp->frames[0];
-        for (uint32_t i = 1; i < bp->capacity; i++) {
-            if (bp->frames[i].last_used < victim->last_used) {
-                victim = &bp->frames[i];
+        victim = bp_pick_cold(bp);
+        if (!victim) {
+            for (uint32_t i = 0; i < bp->capacity; i++) {
+                bp->frames[i].ref_count /= 2;
             }
+            victim = bp_pick_cold(bp);
         }
+        if (!victim) victim = bp_pick_oldest(bp);
         if (victim->dirty) {
             if (bp->log && !bp->in_txn) {
                 page_id id = victim->id;
@@ -134,7 +156,16 @@ static bp_frame *bp_evict(buffer_pool *bp) {
     victim->valid = false;
     victim->dirty = false;
     victim->id = INVALID_PAGE;
+    victim->ref_count = 0;
+    victim->prev_used = 0;
     return victim;
+}
+
+static void bp_touch(buffer_pool *bp, bp_frame *f) {
+    f->prev_used = f->last_used;
+    f->last_used = ++bp->clock;
+    if (f->ref_count < 3) f->ref_count++;
+    if (f->ref_count >= 2) bp->k2_promotions++;
 }
 
 buffer_pool *bp_create(pager *pg, uint32_t capacity) {
@@ -158,6 +189,7 @@ buffer_pool *bp_create(pager *pg, uint32_t capacity) {
     bp->hits = 0;
     bp->misses = 0;
     bp->evictions = 0;
+    bp->k2_promotions = 0;
     bp->log = NULL;
     bp->in_txn = false;
     bp->txn = NULL;
@@ -168,6 +200,8 @@ buffer_pool *bp_create(pager *pg, uint32_t capacity) {
         bp->frames[i].dirty = false;
         bp->frames[i].id = INVALID_PAGE;
         bp->frames[i].last_used = 0;
+        bp->frames[i].prev_used = 0;
+        bp->frames[i].ref_count = 0;
     }
     return bp;
 }
@@ -201,7 +235,7 @@ uint8_t *bp_fetch(buffer_pool *bp, page_id num) {
         }
     }
     if (f) {
-        f->last_used = ++bp->clock;
+        bp_touch(bp, f);
         bp->hits++;
         bp_txn_capture(bp, f);
         result = f->data;
@@ -216,6 +250,8 @@ uint8_t *bp_fetch(buffer_pool *bp, page_id num) {
     f->id = num;
     f->valid = true;
     f->dirty = false;
+    f->prev_used = 0;
+    f->ref_count = 1;
     f->last_used = ++bp->clock;
     bp->misses++;
     bp_txn_capture(bp, f);

@@ -66,11 +66,12 @@ static void cmd_stats(db *d, FILE *out) {
     } else {
         fprintf(out, "db size limit: none\n");
     }
-    fprintf(out, "buffer pool: %u pages, hits %llu, misses %llu, evictions %llu\n",
+    fprintf(out, "buffer pool: %u pages, hits %llu, misses %llu, evictions %llu, k2 promotions %llu\n",
             d->bp->capacity,
             (unsigned long long)d->bp->hits,
             (unsigned long long)d->bp->misses,
-            (unsigned long long)d->bp->evictions);
+            (unsigned long long)d->bp->evictions,
+            (unsigned long long)d->bp->k2_promotions);
     fprintf(out, "pager: %u pages used, direct reads %llu, flushes %llu\n",
             pager_used_pages(d->pg),
             (unsigned long long)d->pg->direct_reads,

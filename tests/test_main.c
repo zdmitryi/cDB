@@ -107,6 +107,37 @@ static void test_buffer_pool(void) {
     remove("test_bp.db");
 }
 
+static void test_lru2(void) {
+    remove("test_lru2.db");
+    pager *p = pager_open("test_lru2.db");
+    check(p != NULL, "lru2: pager opens");
+    buffer_pool *bp = bp_create(p, 4);
+    check(bp != NULL, "lru2: pool created");
+
+    bp_fetch(bp, 1);
+    bp_fetch(bp, 2);
+    bp_fetch(bp, 3);
+    bp_fetch(bp, 4);
+
+    bp_fetch(bp, 1);
+    bp_fetch(bp, 1);
+
+    bp_fetch(bp, 5);
+    uint8_t *two = bp_fetch(bp, 2);
+    check(two != NULL, "lru2: page 2 still resident");
+
+    bool one_present = false;
+    for (uint32_t i = 0; i < bp->capacity; i++) {
+        if (bp->frames[i].valid && bp->frames[i].id == 1) one_present = true;
+    }
+    check(one_present, "lru2: twice-used page 1 protected");
+    check(bp->k2_promotions > 0, "lru2: promotions counted");
+
+    bp_destroy(bp);
+    pager_close(p);
+    remove("test_lru2.db");
+}
+
 static void test_storage(void) {
     remove("test_st.db");
     pager *p = pager_open("test_st.db");
@@ -909,6 +940,7 @@ int main(void) {
     printf("cdb tests\n");
     test_pager();
     test_buffer_pool();
+    test_lru2();
     test_storage();
     test_btree();
     test_db();
