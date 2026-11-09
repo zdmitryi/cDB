@@ -148,6 +148,11 @@ static bp_frame *bp_evict(buffer_pool *bp) {
                 uint8_t *img = victim->data;
                 wal_log(bp->log, &id, &img, 1);
             }
+            if (bp->repl && !bp->in_txn) {
+                page_id id = victim->id;
+                uint8_t *img = victim->data;
+                bp->repl(bp->repl_ctx, &id, &img, 1);
+            }
             bp_write_out(bp, victim->id, victim->data);
             victim->dirty = false;
         }
@@ -192,6 +197,8 @@ buffer_pool *bp_create(pager *pg, uint32_t capacity) {
     bp->k2_promotions = 0;
     bp->log = NULL;
     bp->in_txn = false;
+    bp->repl = NULL;
+    bp->repl_ctx = NULL;
     bp->txn = NULL;
     bp->txn_count = 0;
     bp->txn_cap = 0;
@@ -219,6 +226,34 @@ void bp_attach_wal(buffer_pool *bp, wal *w) {
     if (!bp) return;
     bp_lock_acquire(bp);
     bp->log = w;
+    bp_lock_release(bp);
+}
+
+void bp_set_replica(buffer_pool *bp, bp_repl_fn fn, void *ctx) {
+    if (!bp) return;
+    bp_lock_acquire(bp);
+    bp->repl = fn;
+    bp->repl_ctx = ctx;
+    bp_lock_release(bp);
+}
+
+void bp_apply_page(buffer_pool *bp, page_id id, const uint8_t *data) {
+    if (!bp || !data) return;
+    bp_lock_acquire(bp);
+    uint8_t *dst = pager_get_page(bp->pg, id);
+    if (dst) {
+        uint32_t used = 0;
+        if (id == 0) used = ((page0_header *)dst)->used_pages;
+        memcpy(dst, data, PAGE_SIZE);
+        if (id == 0) ((page0_header *)dst)->used_pages = used;
+        for (uint32_t i = 0; i < bp->capacity; i++) {
+            if (bp->frames[i].valid && bp->frames[i].id == id) {
+                memcpy(bp->frames[i].data, data, PAGE_SIZE);
+                bp->frames[i].dirty = false;
+            }
+        }
+        pager_flush(bp->pg);
+    }
     bp_lock_release(bp);
 }
 
@@ -274,33 +309,40 @@ void bp_mark_dirty(buffer_pool *bp, page_id num) {
     bp_lock_release(bp);
 }
 
-void bp_flush(buffer_pool *bp) {
-    if (!bp) return;
-    bp_lock_acquire(bp);
-
+static void bp_publish_dirty(buffer_pool *bp) {
+    if (!bp || (!bp->log && !bp->repl)) return;
     uint32_t ndirty = 0;
     for (uint32_t i = 0; i < bp->capacity; i++) {
         if (bp->frames[i].valid && bp->frames[i].dirty) ndirty++;
     }
+    if (ndirty == 0) return;
 
-    if (bp->log && ndirty > 0) {
-        page_id *ids = malloc((size_t)ndirty * sizeof(page_id));
-        uint8_t **imgs = malloc((size_t)ndirty * sizeof(uint8_t *));
-        if (ids && imgs) {
-            uint32_t k = 0;
-            for (uint32_t i = 0; i < bp->capacity; i++) {
-                bp_frame *f = &bp->frames[i];
-                if (f->valid && f->dirty) {
-                    ids[k] = f->id;
-                    imgs[k] = f->data;
-                    k++;
-                }
-            }
-            wal_log(bp->log, ids, imgs, (int)k);
-        }
+    page_id *ids = malloc((size_t)ndirty * sizeof(page_id));
+    uint8_t **imgs = malloc((size_t)ndirty * sizeof(uint8_t *));
+    if (!ids || !imgs) {
         free(ids);
         free(imgs);
+        return;
     }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < bp->capacity; i++) {
+        bp_frame *f = &bp->frames[i];
+        if (f->valid && f->dirty) {
+            ids[k] = f->id;
+            imgs[k] = f->data;
+            k++;
+        }
+    }
+    if (bp->log) wal_log(bp->log, ids, imgs, (int)k);
+    if (bp->repl) bp->repl(bp->repl_ctx, ids, imgs, (int)k);
+    free(ids);
+    free(imgs);
+}
+
+void bp_flush(buffer_pool *bp) {
+    if (!bp) return;
+    bp_lock_acquire(bp);
+    bp_publish_dirty(bp);
 
     for (uint32_t i = 0; i < bp->capacity; i++) {
         bp_frame *f = &bp->frames[i];

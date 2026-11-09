@@ -9,6 +9,8 @@
 #include "wal.h"
 #include "compress.h"
 #include "vacuum.h"
+#include "repl.h"
+#include "server.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -994,6 +996,76 @@ static void test_group_commit(void) {
     remove("test_gc.db.wal");
 }
 
+static void test_replication(void) {
+    remove("test_rep_m.db");
+    remove("test_rep_m.db.wal");
+    remove("test_rep_s.db");
+    remove("test_rep_s.db.wal");
+
+    db *master = db_open("test_rep_m.db", 16);
+    check(master != NULL, "rep: master opens");
+    char err[160];
+    repl *rep = repl_master_start(master, 5902, err, sizeof(err));
+    check(rep != NULL, "rep: master starts replication");
+
+    db *slave = db_open("test_rep_s.db", 16);
+    check(slave != NULL, "rep: slave opens");
+    db_set_read_only(slave, true);
+    repl_slave *rs = repl_slave_start(slave, "127.0.0.1", 5902,
+                                      NULL, NULL, NULL, err, sizeof(err));
+    check(rs != NULL, "rep: slave connects");
+
+    char ins_err[128];
+    for (int i = 0; i < 5; i++) {
+        char json[96];
+        snprintf(json, sizeof(json), "{\"name\": \"r%d\", \"age\": %d}", i, i);
+        db_insert(master, json, ins_err, sizeof(ins_err));
+        bp_flush(master->bp);
+    }
+
+    int tries = 0;
+    query_result r;
+    while (tries++ < 100) {
+        db_query_all(slave, false, &r);
+        if (r.matched == 5) break;
+#ifdef _WIN32
+        Sleep(50);
+#else
+        usleep(50000);
+#endif
+    }
+    check(r.matched == 5, "rep: slave received all pages");
+    check(repl_master_clients(rep) == 1, "rep: master reports one slave");
+
+    check(db_insert(slave, "{\"name\": \"nope\", \"age\": 9}", ins_err,
+                    sizeof(ins_err)) == 0,
+          "rep: slave rejects writes");
+
+    repl_slave_stop(rs);
+    repl_master_stop(rep);
+    db_close(slave);
+    db_close(master);
+
+    remove("test_rep_m.db");
+    remove("test_rep_m.db.wal");
+    remove("test_rep_s.db");
+    remove("test_rep_s.db.wal");
+}
+
+static void test_shard_ids(void) {
+    check(shard_global_id(0, 0, 2) == 0, "shard: local 0 on 0");
+    check(shard_global_id(0, 1, 2) == 1, "shard: local 0 on 1");
+    check(shard_global_id(1, 0, 2) == 2, "shard: local 1 on 0");
+    check(shard_global_id(1, 1, 2) == 3, "shard: local 1 on 1");
+    for (uint32_t i = 0; i < 10; i++) {
+        for (uint32_t s = 0; s < 2; s++) {
+            uint32_t g = shard_global_id(i, (int)s, 2);
+            check(shard_index_for_id(g, 2) == s, "shard: global id maps back");
+            check(shard_local_id(g, 2) == i, "shard: global id local part");
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -1021,6 +1093,8 @@ int main(void) {
     test_fulltext_contains();
     test_async_wal();
     test_group_commit();
+    test_shard_ids();
+    test_replication();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

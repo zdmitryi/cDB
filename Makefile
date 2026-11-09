@@ -9,7 +9,7 @@ LDLIBS = -pthread
 endif
 
 CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/executor.c src/compress.c src/fulltext.c src/vacuum.c
-APP  = $(CORE) src/commands.c src/server.c
+APP  = $(CORE) src/commands.c src/server.c src/repl.c src/shard.c
 LIB  = lib/cJSON.c
 
 .PHONY: all clean test

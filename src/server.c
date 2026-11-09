@@ -1,6 +1,7 @@
 #include "server.h"
 #include "commands.h"
 #include "vacuum.h"
+#include "repl.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,6 +188,50 @@ int run_server(const char *db_path, int port, uint32_t cache_pages) {
                          CDB_DEFAULT_MAX_DB_PAGES, false);
 }
 
+static volatile int g_server_stop = 0;
+
+static int serve_loop(sock_t listener) {
+    for (;;) {
+        if (g_server_stop) break;
+        sock_t client = accept(listener, NULL, NULL);
+        if (client == SOCK_INVALID) {
+            if (g_server_stop) break;
+            continue;
+        }
+#ifdef _WIN32
+        HANDLE th = CreateThread(NULL, 0, client_thread, (LPVOID)(intptr_t)client, 0, NULL);
+        if (th) CloseHandle(th);
+        else sock_close(client);
+#else
+        pthread_t th;
+        if (pthread_create(&th, NULL, client_thread, (void *)(intptr_t)client) == 0) {
+            pthread_detach(th);
+        } else {
+            sock_close(client);
+        }
+#endif
+    }
+    return 0;
+}
+
+static sock_t open_listener(int port) {
+    sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener == SOCK_INVALID) return SOCK_INVALID;
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((unsigned short)port);
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(listener, 16) != 0) {
+        sock_close(listener);
+        return SOCK_INVALID;
+    }
+    return listener;
+}
+
 int run_server_ex(const char *db_path, int port, uint32_t cache_pages,
                   uint32_t max_cache_pages, uint32_t max_db_pages,
                   bool read_only) {
@@ -221,33 +266,11 @@ int run_server_ex(const char *db_path, int port, uint32_t cache_pages,
         }
     }
 
-    sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
+    sock_t listener = open_listener(port);
     if (listener == SOCK_INVALID) {
-        printf("cannot create socket\n");
-        db_close(g_db);
-        sock_cleanup();
-        return 1;
-    }
-
-    int yes = 1;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((unsigned short)port);
-
-    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         printf("cannot bind port %d\n", port);
-        sock_close(listener);
-        db_close(g_db);
-        sock_cleanup();
-        return 1;
-    }
-    if (listen(listener, 16) != 0) {
-        printf("cannot listen on port %d\n", port);
-        sock_close(listener);
+        vacuum_stop(vd);
+        if (!read_only) remove(lock_path);
         db_close(g_db);
         sock_cleanup();
         return 1;
@@ -255,27 +278,129 @@ int run_server_ex(const char *db_path, int port, uint32_t cache_pages,
 
     printf("cDB server listening on port %d (%s)\n", port, db_path);
     fflush(stdout);
-
-    for (;;) {
-        sock_t client = accept(listener, NULL, NULL);
-        if (client == SOCK_INVALID) continue;
-#ifdef _WIN32
-        HANDLE th = CreateThread(NULL, 0, client_thread, (LPVOID)(intptr_t)client, 0, NULL);
-        if (th) CloseHandle(th);
-        else sock_close(client);
-#else
-        pthread_t th;
-        if (pthread_create(&th, NULL, client_thread, (void *)(intptr_t)client) == 0) {
-            pthread_detach(th);
-        } else {
-            sock_close(client);
-        }
-#endif
-    }
+    serve_loop(listener);
 
     sock_close(listener);
     vacuum_stop(vd);
     if (!read_only) remove(lock_path);
+    db_close(g_db);
+    sock_cleanup();
+    return 0;
+}
+
+int run_master(const char *db_path, int port, int repl_port,
+               uint32_t cache_pages, uint32_t max_cache_pages,
+               uint32_t max_db_pages) {
+    if (!db_path || port <= 0 || port > 65535 || repl_port <= 0 || repl_port > 65535) {
+        printf("invalid master arguments\n");
+        return 1;
+    }
+    if (sock_startup() != 0) {
+        printf("socket startup failed\n");
+        return 1;
+    }
+    g_db = db_open_limited(db_path, cache_pages, max_cache_pages, max_db_pages);
+    if (!g_db) {
+        printf("cannot open %s\n", db_path);
+        sock_cleanup();
+        return 1;
+    }
+    cmd_lock_init();
+
+    char lock_path[560];
+    snprintf(lock_path, sizeof(lock_path), "%s.vacuum.lock", db_path);
+    vacuum_daemon *vd = vacuum_start(&g_db, lock_path, stdout, 300000, 20,
+                                     cache_pages, vacuum_lock, vacuum_unlock, NULL);
+    if (vd) {
+        printf("background vacuum active (every 5 min, 20%% dead)\n");
+    } else {
+        printf("background vacuum already running for this database\n");
+    }
+
+    char err[160];
+    repl *rep = repl_master_start(g_db, repl_port, err, sizeof(err));
+    if (!rep) {
+        printf("replication failed: %s\n", err);
+        vacuum_stop(vd);
+        remove(lock_path);
+        db_close(g_db);
+        sock_cleanup();
+        return 1;
+    }
+
+    sock_t listener = open_listener(port);
+    if (listener == SOCK_INVALID) {
+        printf("cannot bind port %d\n", port);
+        repl_master_stop(rep);
+        vacuum_stop(vd);
+        remove(lock_path);
+        db_close(g_db);
+        sock_cleanup();
+        return 1;
+    }
+
+    printf("cDB master listening on port %d (%s), replication on %d\n",
+           port, db_path, repl_port);
+    fflush(stdout);
+    serve_loop(listener);
+
+    sock_close(listener);
+    repl_master_stop(rep);
+    vacuum_stop(vd);
+    remove(lock_path);
+    db_close(g_db);
+    sock_cleanup();
+    return 0;
+}
+
+int run_slave(const char *db_path, int port, const char *master_host,
+              int master_port, uint32_t cache_pages,
+              uint32_t max_cache_pages) {
+    if (!db_path || !master_host || port <= 0 || port > 65535 ||
+        master_port <= 0 || master_port > 65535) {
+        printf("invalid slave arguments\n");
+        return 1;
+    }
+    if (sock_startup() != 0) {
+        printf("socket startup failed\n");
+        return 1;
+    }
+    g_db = db_open_limited(db_path, cache_pages, max_cache_pages, 0);
+    if (!g_db) {
+        printf("cannot open %s\n", db_path);
+        sock_cleanup();
+        return 1;
+    }
+    db_set_read_only(g_db, true);
+    cmd_lock_init();
+
+    char err[160];
+    repl_slave *rs = repl_slave_start(g_db, master_host, master_port,
+                                      vacuum_lock, vacuum_unlock, NULL,
+                                      err, sizeof(err));
+    if (!rs) {
+        printf("replication failed: %s\n", err);
+        db_close(g_db);
+        sock_cleanup();
+        return 1;
+    }
+
+    sock_t listener = open_listener(port);
+    if (listener == SOCK_INVALID) {
+        printf("cannot bind port %d\n", port);
+        repl_slave_stop(rs);
+        db_close(g_db);
+        sock_cleanup();
+        return 1;
+    }
+
+    printf("cDB slave listening on port %d (%s), following %s:%d\n",
+           port, db_path, master_host, master_port);
+    fflush(stdout);
+    serve_loop(listener);
+
+    sock_close(listener);
+    repl_slave_stop(rs);
     db_close(g_db);
     sock_cleanup();
     return 0;

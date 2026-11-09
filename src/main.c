@@ -13,6 +13,9 @@ static void print_usage(const char *prog) {
     printf("  %s <db-file> [--max-cache N] [--max-db N] [--slave]\n", prog);
     printf("  %s bench                  run benchmarks\n", prog);
     printf("  %s server <port> [db] [--max-cache N] [--max-db N] [--slave]\n", prog);
+    printf("  %s server_master <port> <db> <repl-port> [options]\n", prog);
+    printf("  %s server_slave <port> <db> <master-host> <master-port> [options]\n", prog);
+    printf("  %s router <port> <host:port,...> [nshards]\n", prog);
     printf("  %s client <ip> <port>     connect to server\n", prog);
 }
 
@@ -190,6 +193,41 @@ int main(int argc, char **argv) {
             return 1;
         }
         return run_client(argv[2], atoi(argv[3]));
+    }
+    if (!strcmp(argv[1], "server_master")) {
+        if (argc < 5) {
+            printf("usage: %s server_master <port> <db> <repl-port> [options]\n", argv[0]);
+            return 1;
+        }
+        launch_options opts;
+        if (!parse_launch_options(argc, argv, 5, &opts)) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        return run_master(argv[3], atoi(argv[2]), atoi(argv[4]),
+                          opts.cache_pages, opts.max_cache_pages, opts.max_db_pages);
+    }
+    if (!strcmp(argv[1], "server_slave")) {
+        if (argc < 6) {
+            printf("usage: %s server_slave <port> <db> <master-host> <master-port> [options]\n",
+                   argv[0]);
+            return 1;
+        }
+        launch_options opts;
+        if (!parse_launch_options(argc, argv, 6, &opts)) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        return run_slave(argv[3], atoi(argv[2]), argv[4], atoi(argv[5]),
+                         opts.cache_pages, opts.max_cache_pages);
+    }
+    if (!strcmp(argv[1], "router")) {
+        if (argc < 4) {
+            printf("usage: %s router <port> <host:port,host:port> [nshards]\n", argv[0]);
+            return 1;
+        }
+        int nshards = argc >= 5 ? atoi(argv[4]) : 2;
+        return run_shard_router(atoi(argv[2]), argv[3], nshards);
     }
 
     launch_options opts;
