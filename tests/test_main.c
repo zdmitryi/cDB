@@ -935,6 +935,65 @@ static void test_fulltext_contains(void) {
     remove("test_ftc.db.wal");
 }
 
+static void test_async_wal(void) {
+    remove("test_awal.db");
+    remove("test_awal.db.wal");
+    db *d = db_open("test_awal.db", 16);
+    check(d != NULL, "awal: opens");
+    wal_set_mode(d->log, WAL_MODE_ASYNC);
+    check(wal_get_mode(d->log) == WAL_MODE_ASYNC, "awal: async mode set");
+
+    char err[128];
+    for (int i = 0; i < 40; i++) {
+        char json[96];
+        snprintf(json, sizeof(json), "{\"name\": \"a%d\", \"age\": %d}", i, i);
+        check(db_insert(d, json, err, sizeof(err)) != 0, "awal: async insert");
+        bp_flush(d->bp);
+    }
+    check(wal_pending_writes(d->log) == 0, "awal: queue drained");
+    check(wal_group_commits(d->log) > 0, "awal: group commits recorded");
+
+    check(wal_sync(d->log) >= 0, "awal: explicit sync");
+    db_close(d);
+
+    d = db_open("test_awal.db", 16);
+    check(d != NULL, "awal: reopen after async writes");
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched == 40, "awal: no writes lost");
+    db_close(d);
+
+    remove("test_awal.db");
+    remove("test_awal.db.wal");
+}
+
+static void test_group_commit(void) {
+    remove("test_gc.db");
+    remove("test_gc.db.wal");
+    db *d = db_open("test_gc.db", 16);
+    check(d != NULL, "gc: opens");
+    wal_set_mode(d->log, WAL_MODE_GROUP);
+    char err[128];
+    for (int i = 0; i < 20; i++) {
+        char json[96];
+        snprintf(json, sizeof(json), "{\"name\": \"g%d\", \"age\": %d}", i, i);
+        db_insert(d, json, err, sizeof(err));
+        bp_flush(d->bp);
+    }
+    check(wal_group_commits(d->log) > 0, "gc: group commits counted");
+    check(wal_pending_writes(d->log) == 0, "gc: group commits are durable on return");
+
+    db_close(d);
+    d = db_open("test_gc.db", 16);
+    check(d != NULL, "gc: reopen");
+    query_result r;
+    db_query_all(d, false, &r);
+    check(r.matched == 20, "gc: all docs survived");
+    db_close(d);
+    remove("test_gc.db");
+    remove("test_gc.db.wal");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("cdb tests\n");
@@ -960,6 +1019,8 @@ int main(void) {
     test_vacuum_lock();
     test_fulltext();
     test_fulltext_contains();
+    test_async_wal();
+    test_group_commit();
     if (failures == 0) {
         printf("all tests passed\n");
         return 0;

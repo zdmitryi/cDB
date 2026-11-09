@@ -164,8 +164,8 @@ static bp_frame *bp_evict(buffer_pool *bp) {
 static void bp_touch(buffer_pool *bp, bp_frame *f) {
     f->prev_used = f->last_used;
     f->last_used = ++bp->clock;
-    if (f->ref_count < 3) f->ref_count++;
     if (f->ref_count >= 2) bp->k2_promotions++;
+    if (f->ref_count < 3) f->ref_count++;
 }
 
 buffer_pool *bp_create(pager *pg, uint32_t capacity) {

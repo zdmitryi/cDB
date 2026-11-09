@@ -35,6 +35,8 @@ static void cmd_help(FILE *out) {
     fprintf(out, "  indexes\n");
     fprintf(out, "  search <word>\n");
     fprintf(out, "  compress\n");
+    fprintf(out, "  wal sync | wal group | wal async\n");
+    fprintf(out, "  walsync\n");
     fprintf(out, "  find age > 18\n");
     fprintf(out, "  find name = Ivan\n");
     fprintf(out, "  find all\n");
@@ -60,6 +62,12 @@ static void cmd_stats(db *d, FILE *out) {
             fprintf(out, "  [%d] %s\n", i, name);
         }
     }
+    wal_mode wm = wal_get_mode(d->log);
+    const char *wm_name = wm == WAL_MODE_ASYNC ? "async"
+                        : (wm == WAL_MODE_GROUP ? "group-commit" : "sync");
+    fprintf(out, "wal: %s, group commits %llu, queued %llu\n", wm_name,
+            (unsigned long long)wal_group_commits(d->log),
+            (unsigned long long)wal_pending_writes(d->log));
     fprintf(out, "mode: %s\n", db_is_read_only(d) ? "read-only" : "read-write");
     if (db_max_db_pages(d) > 0) {
         fprintf(out, "db size limit: %u pages\n", db_max_db_pages(d));
@@ -286,6 +294,23 @@ int execute_command(db **dp, char *cmd, FILE *out) {
         cmd_search(d, rest, out);
     } else if (!strcmp(cmd, "compress")) {
         cmd_compress(d, out);
+    } else if (!strncmp(cmd, "wal", 3) && (cmd[3] == ' ' || cmd[3] == '\t')) {
+        char *arg = cdb_trim(cmd + 3);
+        if (!strcmp(arg, "sync")) {
+            wal_set_mode(d->log, WAL_MODE_SYNC);
+            fprintf(out, "wal mode: sync\n");
+        } else if (!strcmp(arg, "group")) {
+            wal_set_mode(d->log, WAL_MODE_GROUP);
+            fprintf(out, "wal mode: group-commit\n");
+        } else if (!strcmp(arg, "async")) {
+            wal_set_mode(d->log, WAL_MODE_ASYNC);
+            fprintf(out, "wal mode: async\n");
+        } else {
+            fprintf(out, "usage: wal sync | wal group | wal async\n");
+        }
+    } else if (!strcmp(cmd, "walsync")) {
+        wal_sync(d->log);
+        fprintf(out, "wal flushed\n");
     } else if (!strncmp(cmd, "maxdb", 5) && (cmd[5] == ' ' || cmd[5] == '\t')) {
         char *arg = cdb_trim(cmd + 5);
         if (!strcmp(arg, "off") || !strcmp(arg, "0")) {
