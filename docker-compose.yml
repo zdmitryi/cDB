@@ -1,0 +1,38 @@
+services:
+  server:
+    build: .
+    image: cdb:local
+    container_name: cdb-server
+    command: ["server", "7070", "/data/cdb.db"]
+    volumes:
+      - cdb-data:/data
+    ports:
+      - "7070:7070"
+
+  master:
+    build: .
+    image: cdb:local
+    container_name: cdb-master
+    command: ["server_master", "7080", "/data/master.db", "7081"]
+    volumes:
+      - cdb-master:/data
+    ports:
+      - "7080:7080"
+      - "7081:7081"
+
+  slave:
+    build: .
+    image: cdb:local
+    container_name: cdb-slave
+    command: ["server_slave", "7090", "/data/slave.db", "master", "7081"]
+    volumes:
+      - cdb-slave:/data
+    ports:
+      - "7090:7090"
+    depends_on:
+      - master
+
+volumes:
+  cdb-data:
+  cdb-master:
+  cdb-slave:

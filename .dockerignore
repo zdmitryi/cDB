@@ -1,0 +1,9 @@
+bin/
+*.db
+*.db.wal
+*.wal
+*.vacuum
+*.vacuum.lock
+*.restore
+cdb
+cdb_tests
