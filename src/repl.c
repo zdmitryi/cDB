@@ -105,6 +105,14 @@ static void repl_sock_close(repl_sock s) {
 #endif
 }
 
+static void repl_sock_wake(repl_sock s) {
+#ifdef _WIN32
+    shutdown(s, SD_BOTH);
+#else
+    shutdown(s, SHUT_RDWR);
+#endif
+}
+
 static int repl_sock_startup(void) {
 #ifdef _WIN32
     static bool started = false;
@@ -114,6 +122,20 @@ static int repl_sock_startup(void) {
     started = true;
 #endif
     return 0;
+}
+
+static void repl_sock_timeouts(repl_sock s, int seconds) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)seconds * 1000u;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = seconds;
+    tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 }
 
 static void client_free(repl_client *c) {
@@ -195,7 +217,11 @@ static void *repl_accept_thread(void *arg)
     repl *r = (repl *)arg;
     while (!r->stop) {
         struct sockaddr_in addr;
+#ifdef _WIN32
         int alen = (int)sizeof(addr);
+#else
+        socklen_t alen = (socklen_t)sizeof(addr);
+#endif
         repl_sock s = accept(r->listener, (struct sockaddr *)&addr, &alen);
         if (s == REPL_INVALID) break;
 
@@ -205,6 +231,7 @@ static void *repl_accept_thread(void *arg)
             continue;
         }
         c->sock = s;
+        repl_sock_timeouts(s, 10);
 
         if (repl_sock_send(s, REPL_MAGIC, REPL_MAGIC_LEN) != 0) {
             client_free(c);
@@ -289,7 +316,10 @@ void repl_master_stop(repl *r) {
     if (!r) return;
     r->stop = 1;
     if (r->d && r->d->bp) bp_set_replica(r->d->bp, NULL, NULL);
-    if (r->listener != REPL_INVALID) repl_sock_close(r->listener);
+    if (r->listener != REPL_INVALID) {
+        repl_sock_wake(r->listener);
+        repl_sock_close(r->listener);
+    }
     if (r->thread_started) {
 #ifdef _WIN32
         WaitForSingleObject(r->thread, INFINITE);
@@ -454,7 +484,10 @@ repl_slave *repl_slave_start(db *d, const char *host, int port,
 void repl_slave_stop(repl_slave *rs) {
     if (!rs) return;
     rs->stop = 1;
-    if (rs->sock != REPL_INVALID) repl_sock_close(rs->sock);
+    if (rs->sock != REPL_INVALID) {
+        repl_sock_wake(rs->sock);
+        repl_sock_close(rs->sock);
+    }
     if (rs->thread_started) {
 #ifdef _WIN32
         WaitForSingleObject(rs->thread, INFINITE);

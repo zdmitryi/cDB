@@ -6,13 +6,13 @@
 #include "wal.h"
 
 typedef struct {
+    uint8_t data[PAGE_SIZE];
     page_id id;
     bool valid;
     bool dirty;
     uint64_t last_used;
     uint64_t prev_used;
     uint32_t ref_count;
-    uint8_t data[PAGE_SIZE];
 } bp_frame;
 
 typedef struct {
@@ -47,6 +47,7 @@ typedef struct {
 
 buffer_pool *bp_create(pager *pg, uint32_t capacity);
 void bp_destroy(buffer_pool *bp);
+void bp_abandon(buffer_pool *bp);
 uint8_t *bp_fetch(buffer_pool *bp, page_id num);
 void bp_mark_dirty(buffer_pool *bp, page_id num);
 void bp_flush(buffer_pool *bp);

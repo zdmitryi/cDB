@@ -102,6 +102,7 @@ db *db_open_limited(const char *path, uint32_t cache_pages,
 void db_close(db *d) {
     if (!d) return;
     bp_flush(d->bp);
+    storage_close(d->st);
     ft_destroy(d->ft);
     bp_destroy(d->bp);
     pager_close(d->pg);

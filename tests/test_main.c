@@ -170,6 +170,7 @@ static void test_storage(void) {
     check(r == -1, "st: missing doc fails");
 
     bp_destroy(bp);
+    storage_close(st);
     pager_close(p);
 
     p = pager_open("test_st.db");
@@ -181,6 +182,7 @@ static void test_storage(void) {
     check(r == 0 && strcmp(buf, "{\"name\": \"Ivan\", \"age\": 20}") == 0, "st: doc survives restart");
 
     bp_destroy(bp);
+    storage_close(st);
     pager_close(p);
     remove("test_st.db");
 }
@@ -576,9 +578,9 @@ static void test_crash_recovery(void) {
     check(db_commit(d) == 0, "crash: commit");
     check(wal_has_records(d->log), "crash: wal holds committed pages");
 
-    free(d->bp->frames);
-    free(d->bp->txn);
-    free(d->bp);
+    bp_abandon(d->bp);
+    storage_close(d->st);
+    ft_destroy(d->ft);
     pager_close(d->pg);
     wal_close(d->log);
     free(d);
@@ -676,10 +678,13 @@ static void test_level1(void) {
     remove("test_l1.bak");
 }
 
-static void test_compression(void) {    uint8_t src[PAGE_SIZE];
-    uint8_t packed[PAGE_SIZE];
+static void test_compression(void) {
+    uint8_t src[PAGE_SIZE];
     uint8_t back[PAGE_SIZE];
     size_t cap = rle_bound(PAGE_SIZE);
+    uint8_t *packed = malloc(cap);
+    check(packed != NULL, "cmp: buffer allocated");
+    if (!packed) return;
 
     memset(src, 0x5A, sizeof(src));
     size_t n = rle_compress(src, sizeof(src), packed, cap);
@@ -694,6 +699,8 @@ static void test_compression(void) {    uint8_t src[PAGE_SIZE];
     check(memcmp(src, back, sizeof(src)) == 0, "cmp: mixed roundtrip");
 
     check(rle_decompress(packed, n, back, 16) == 0, "cmp: small output rejected");
+    check(rle_compress(src, sizeof(src), packed, 8) == 0, "cmp: small output buffer rejected");
+    free(packed);
 }
 
 static void test_vacuum_daemon(void) {

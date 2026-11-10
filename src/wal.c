@@ -506,6 +506,7 @@ int wal_recover(wal *w, pager *pg) {
             if (n > 0) {
                 wal_apply(pg, pending, n);
                 applied += n;
+                for (int i = 0; i < n; i++) free(pending[i].data);
                 n = 0;
             }
             continue;

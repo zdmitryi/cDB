@@ -222,6 +222,14 @@ void bp_destroy(buffer_pool *bp) {
     free(bp);
 }
 
+void bp_abandon(buffer_pool *bp) {
+    if (!bp) return;
+    bp_lock_destroy(bp->lock);
+    free(bp->txn);
+    free(bp->frames);
+    free(bp);
+}
+
 void bp_attach_wal(buffer_pool *bp, wal *w) {
     if (!bp) return;
     bp_lock_acquire(bp);
