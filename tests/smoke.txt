@@ -1,0 +1,27 @@
+insert {"name":"Ivan","age":20,"body":"hello world"}
+insert {"name":"Oleg","age":15,"body":"world peace"}
+insert {"name":"Anna","age":25,"body":"hello again"}
+create index age
+find age > 10
+SELECT * FROM docs WHERE age > 10
+EXPLAIN SELECT * FROM docs WHERE age > 10 AND name = Ivan
+search world
+update 65537 {"name":"Oleg","age":31,"body":"new world"}
+delete 65538
+find all
+vacuum
+compress
+stats
+indexes
+backup smoke.bak
+restore smoke.bak
+find all
+wal group
+insert {"name":"Petr","age":7,"body":"group commit test"}
+walsync
+wal async
+insert {"name":"Maria","age":41,"body":"async commit test"}
+walsync
+flush
+find all
+exit

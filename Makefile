@@ -1,31 +1,49 @@
 CC     = gcc
-CFLAGS = -Wall -Wextra -O2 -std=c11
+CFLAGS = -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 INC    = -Iinclude -Ilib
 
 ifeq ($(OS),Windows_NT)
-LDLIBS = -lws2_32
+EXE     = .exe
+LDLIBS  = -lws2_32
 else
-LDLIBS = -pthread
+EXE     =
+LDLIBS  = -pthread
 endif
 
 CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/executor.c src/compress.c src/fulltext.c src/vacuum.c
 APP  = $(CORE) src/commands.c src/server.c src/repl.c src/shard.c
 LIB  = lib/cJSON.c
 
-.PHONY: all clean test
+.PHONY: all clean test stress sanitize smoke
 
-all: bin/cdb.exe bin/cdb_tests.exe
+all: bin/cdb$(EXE) bin/cdb_tests$(EXE) bin/cdb_stress$(EXE)
 
-bin/cdb.exe: $(APP) src/main.c $(LIB)
+bin/cdb$(EXE): $(APP) src/main.c $(LIB)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $(INC) -o $@ $(APP) src/main.c $(LIB) $(LDLIBS)
 
-bin/cdb_tests.exe: $(CORE) tests/test_main.c $(LIB)
+bin/cdb_tests$(EXE): $(CORE) src/repl.c src/shard.c tests/test_main.c $(LIB)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) $(INC) -o $@ $(CORE) tests/test_main.c $(LIB)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(CORE) src/repl.c src/shard.c tests/test_main.c $(LIB) $(LDLIBS)
 
-test: bin/cdb_tests.exe
-	./bin/cdb_tests.exe
+bin/cdb_stress$(EXE): $(CORE) src/repl.c src/shard.c tests/stress_main.c $(LIB)
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $(INC) -o $@ $(CORE) src/repl.c src/shard.c tests/stress_main.c $(LIB) $(LDLIBS)
+
+test: bin/cdb_tests$(EXE)
+	./bin/cdb_tests$(EXE)
+
+stress: bin/cdb_stress$(EXE)
+	./bin/cdb_stress$(EXE)
+
+smoke: bin/cdb$(EXE)
+	rm -f smoke.db smoke.db.wal smoke.bak
+	./bin/cdb$(EXE) smoke.db < tests/smoke.txt
+	rm -f smoke.db smoke.db.wal smoke.bak
+
+sanitize: CFLAGS += -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+sanitize: LDLIBS += -fsanitize=address,undefined
+sanitize: clean all test stress
 
 clean:
-	rm -rf bin *.db
+	rm -rf bin *.db *.db.wal *.bak *.vacuum *.lock
