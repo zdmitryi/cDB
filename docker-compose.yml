@@ -32,7 +32,40 @@ services:
     depends_on:
       - master
 
+  shard1:
+    build: .
+    image: cdb:local
+    container_name: cdb-shard1
+    command: ["server", "7101", "/data/shard1.db"]
+    volumes:
+      - cdb-shard1:/data
+    ports:
+      - "7101:7101"
+
+  shard2:
+    build: .
+    image: cdb:local
+    container_name: cdb-shard2
+    command: ["server", "7102", "/data/shard2.db"]
+    volumes:
+      - cdb-shard2:/data
+    ports:
+      - "7102:7102"
+
+  router:
+    build: .
+    image: cdb:local
+    container_name: cdb-router
+    command: ["router", "7100", "shard1:7101,shard2:7102", "2"]
+    ports:
+      - "7100:7100"
+    depends_on:
+      - shard1
+      - shard2
+
 volumes:
   cdb-data:
   cdb-master:
   cdb-slave:
+  cdb-shard1:
+  cdb-shard2:

@@ -21,7 +21,8 @@ RUN /src/cdb_tests
 
 FROM debian:bookworm-slim
 
-RUN useradd --create-home --uid 10001 cdb
+RUN useradd --create-home --uid 10001 cdb && \
+    mkdir -p /data && chown cdb:cdb /data
 WORKDIR /data
 
 COPY --from=build /src/cdb /usr/local/bin/cdb

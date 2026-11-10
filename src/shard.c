@@ -17,6 +17,7 @@ typedef SOCKET shard_sock;
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 typedef int shard_sock;
 #define SHARD_INVALID (-1)
@@ -99,8 +100,20 @@ static int shard_call(shard_target *t, const char *cmd, char **payload,
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((unsigned short)t->port);
-    if (inet_pton(AF_INET, t->host, &addr.sin_addr) != 1 ||
-        connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    if (inet_pton(AF_INET, t->host, &addr.sin_addr) != 1) {
+        struct addrinfo hints;
+        struct addrinfo *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(t->host, NULL, &hints, &res) != 0 || !res) {
+            shard_close(s);
+            return -1;
+        }
+        addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
+    }
+    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         shard_close(s);
         return -1;
     }

@@ -17,6 +17,7 @@ typedef SOCKET repl_sock;
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
@@ -122,6 +123,14 @@ static int repl_sock_startup(void) {
     started = true;
 #endif
     return 0;
+}
+
+static void repl_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((useconds_t)ms * 1000);
+#endif
 }
 
 static void repl_sock_timeouts(repl_sock s, int seconds) {
@@ -460,14 +469,34 @@ repl_slave *repl_slave_start(db *d, const char *host, int port,
     addr.sin_family = AF_INET;
     addr.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        if (err && err_len) snprintf(err, err_len, "invalid master address %s", host);
-        repl_sock_close(rs->sock);
-        free(rs);
-        return NULL;
+        struct addrinfo hints;
+        struct addrinfo *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+            if (err && err_len) snprintf(err, err_len, "invalid master address %s", host);
+            repl_sock_close(rs->sock);
+            free(rs);
+            return NULL;
+        }
+        addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
     }
-    if (connect(rs->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        if (err && err_len) snprintf(err, err_len, "cannot connect to master %s:%d", host, port);
+    int connected = 0;
+    for (int attempt = 0; attempt < 30 && !connected; attempt++) {
+        if (connect(rs->sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            connected = 1;
+            break;
+        }
         repl_sock_close(rs->sock);
+        repl_sleep_ms(1000);
+        rs->sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (rs->sock == REPL_INVALID) break;
+    }
+    if (!connected) {
+        if (err && err_len) snprintf(err, err_len, "cannot connect to master %s:%d", host, port);
+        if (rs->sock != REPL_INVALID) repl_sock_close(rs->sock);
         free(rs);
         return NULL;
     }

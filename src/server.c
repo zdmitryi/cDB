@@ -18,6 +18,7 @@ typedef SOCKET sock_t;
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 #include <pthread.h>
 typedef int sock_t;
@@ -428,10 +429,19 @@ int run_client(const char *host, int port) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        printf("invalid address %s\n", host);
-        sock_close(sock);
-        sock_cleanup();
-        return 1;
+        struct addrinfo hints;
+        struct addrinfo *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+            printf("invalid address %s\n", host);
+            sock_close(sock);
+            sock_cleanup();
+            return 1;
+        }
+        addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
     }
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         printf("cannot connect to %s:%d\n", host, port);
