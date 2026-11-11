@@ -1,0 +1,59 @@
+insert {"name": "Ivan", "age": 20, "city": {"name": "Moscow"}, "active": true}
+insert {"name": "Oleg", "age": 15, "city": {"name": "Kazan"}, "active": false}
+insert {"name": "Anna", "age": 25, "city": {"name": "Moscow"}, "active": true}
+find all
+find city.name = Moscow
+find active = true
+find name LIKE Ann
+find name LIKE ann
+find name CONTAINS ANNA
+indexes
+explain select * from docs where age >= 20
+select * from docs where age >= 20
+explain select * from docs where name = Ivan
+explain select * from docs where age >= 20 and active = true
+drop index age
+explain select * from docs where age >= 20
+create index age
+insert {"name": "Petr", "age": 33, "body": "distributed systems and databases"}
+search systems
+search SYSTEMS
+explain select * from docs where body CONTAINS systems
+select * from docs where body CONTAINS systems
+select * from docs where name CONTAINS systems
+delete 65537
+find all
+update 65536 {"name": "Ivan", "age": 21, "city": {"name": "Moscow"}, "active": true}
+find all
+stats
+vacuum
+stats
+compress
+begin
+insert {"name": "Txn", "age": 99}
+find all
+rollback
+find all
+begin
+insert {"name": "Committed", "age": 42}
+commit
+find all
+wal group
+insert {"name": "Grouped", "age": 7}
+walsync
+wal async
+insert {"name": "Async", "age": 8}
+walsync
+stats
+flush
+maxdb 5
+insert {"name": "TooBig", "age": 1, "pad": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+maxdb off
+insert {"name": "Keep", "age": 10}
+backup demo.bak
+insert {"name": "AfterBackup", "age": 11}
+find all
+restore demo.bak
+find all
+stats
+exit

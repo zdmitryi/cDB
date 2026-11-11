@@ -14,7 +14,7 @@ CORE = src/pager.c src/buffer_pool.c src/wal.c src/storage.c src/btree.c src/exe
 APP  = $(CORE) src/commands.c src/server.c src/repl.c src/shard.c
 LIB  = lib/cJSON.c
 
-.PHONY: all clean test stress sanitize smoke
+.PHONY: all clean test stress sanitize smoke demo
 
 all: bin/cdb$(EXE) bin/cdb_tests$(EXE) bin/cdb_stress$(EXE)
 
@@ -40,6 +40,11 @@ smoke: bin/cdb$(EXE)
 	rm -f smoke.db smoke.db.wal smoke.bak
 	./bin/cdb$(EXE) smoke.db < tests/smoke.txt
 	rm -f smoke.db smoke.db.wal smoke.bak
+
+demo: bin/cdb$(EXE)
+	rm -f demo.db demo.db.wal demo.bak
+	./bin/cdb$(EXE) demo.db < tests/demo.txt
+	rm -f demo.db demo.db.wal demo.bak
 
 sanitize: CFLAGS += -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 sanitize: LDLIBS += -fsanitize=address,undefined
