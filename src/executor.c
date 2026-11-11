@@ -126,7 +126,8 @@ static bool validate_indexed_types(db *d, cJSON *root, char *err, size_t err_len
     return true;
 }
 
-doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
+static doc_id db_insert_internal(db *d, const char *json, doc_id forced,
+                                 char *err, size_t err_len) {
     if (err && err_len) err[0] = '\0';
     if (!d || !json) {
         if (err && err_len) snprintf(err, err_len, "no database");
@@ -152,7 +153,8 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
         return 0;
     }
 
-    doc_ptr dp = storage_insert(d->st, json);
+    doc_ptr dp = forced ? storage_insert_with_id(d->st, json, forced)
+                        : storage_insert(d->st, json);
     if (dp.page == INVALID_PAGE) {
         cJSON_Delete(root);
         if (err && err_len) snprintf(err, err_len, "document does not fit or write failed");
@@ -189,6 +191,10 @@ doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
 
     cJSON_Delete(root);
     return id;
+}
+
+doc_id db_insert(db *d, const char *json, char *err, size_t err_len) {
+    return db_insert_internal(d, json, 0, err, err_len);
 }
 
 typedef struct {
@@ -624,7 +630,7 @@ doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) 
     bool ok = validate_indexed_types(d, root, err, err_len);
     cJSON_Delete(root);
     if (!ok) return 0;
-    if (storage_is_deleted(d->st, id) != 0) {
+    if (!storage_exists(d->st, id)) {
         if (err && err_len) snprintf(err, err_len, "document not found");
         return 0;
     }
@@ -642,7 +648,7 @@ doc_id db_update(db *d, doc_id id, const char *json, char *err, size_t err_len) 
         if (err && err_len) snprintf(err, err_len, "delete failed");
         return 0;
     }
-    return db_insert(d, json, err, err_len);
+    return db_insert_internal(d, json, id, err, err_len);
 }
 
 typedef struct {
@@ -651,10 +657,9 @@ typedef struct {
 } vacuum_ctx;
 
 static void vacuum_cb(doc_id id, const char *json, void *ctx) {
-    (void)id;
     vacuum_ctx *c = (vacuum_ctx *)ctx;
     char err[128];
-    if (db_insert(c->target, json, err, sizeof(err)) != 0) {
+    if (db_insert_internal(c->target, json, id, err, sizeof(err)) != 0) {
         c->copied++;
     }
 }
@@ -908,6 +913,8 @@ int db_rollback(db *d) {
     if (!d) return -1;
     int rc = bp_rollback(d->bp);
     if (rc != 0) return rc;
+    storage_invalidate(d->st);
+    db_fts_rebuild(d);
     for (int i = 0; i < CDB_MAX_INDEXES; i++) {
         if (storage_index_enabled(d->st, i)) {
             d->indexes[i].root = storage_index_root(d->st, i);

@@ -4,7 +4,7 @@
 #include "defs.h"
 
 #define CDB_MAGIC 0x43444231u
-#define CDB_VERSION 2u
+#define CDB_VERSION 3u
 #define CDB_MAX_INDEXES 4
 #define CDB_FIELD_LEN 32
 
@@ -22,6 +22,7 @@ typedef struct {
     uint32_t first_doc_page;
     uint32_t last_doc_page;
     uint64_t doc_count;
+    uint64_t next_doc_id;
     index_meta indexes[CDB_MAX_INDEXES];
 } page0_header;
 

@@ -21,9 +21,9 @@ search SYSTEMS
 explain select * from docs where body CONTAINS systems
 select * from docs where body CONTAINS systems
 select * from docs where name CONTAINS systems
-delete 65537
+delete 2
 find all
-update 65536 {"name": "Ivan", "age": 21, "city": {"name": "Moscow"}, "active": true}
+update 1 {"name": "Ivan", "age": 21, "city": {"name": "Moscow"}, "active": true}
 find all
 stats
 vacuum

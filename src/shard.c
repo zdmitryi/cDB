@@ -166,8 +166,8 @@ static int shard_call(shard_target *t, const char *cmd, char **payload,
 }
 
 static int shard_for_id(unsigned long long id, int nshards) {
-    if (nshards <= 0) return 0;
-    return (int)(id % (unsigned long long)nshards);
+    if (nshards <= 0 || id == 0) return 0;
+    return (int)((id - 1) % (unsigned long long)nshards);
 }
 
 static int split_spec(char *spec, shard_target *targets, int max) {
@@ -193,26 +193,28 @@ static int split_spec(char *spec, shard_target *targets, int max) {
 }
 
 static unsigned long long global_id(unsigned long long local, int shard, int n) {
-    return local * (unsigned long long)n + (unsigned long long)shard;
+    if (local == 0) return 0;
+    return (local - 1) * (unsigned long long)n + (unsigned long long)shard + 1;
 }
 
 static unsigned long long local_id(unsigned long long global, int n) {
-    return global / (unsigned long long)n;
+    if (global == 0) return 0;
+    return (global - 1) / (unsigned long long)n + 1;
 }
 
 uint32_t shard_index_for_id(uint32_t gid, int nshards) {
-    if (nshards <= 0) return 0;
-    return gid % (uint32_t)nshards;
+    if (nshards <= 0 || gid == 0) return 0;
+    return (gid - 1) % (uint32_t)nshards;
 }
 
 uint32_t shard_local_id(uint32_t gid, int nshards) {
-    if (nshards <= 0) return gid;
-    return gid / (uint32_t)nshards;
+    if (nshards <= 0 || gid == 0) return gid;
+    return (gid - 1) / (uint32_t)nshards + 1;
 }
 
 uint32_t shard_global_id(uint32_t local, int shard, int nshards) {
-    if (nshards <= 0) return local;
-    return local * (uint32_t)nshards + (uint32_t)shard;
+    if (nshards <= 0 || local == 0) return local;
+    return (local - 1) * (uint32_t)nshards + (uint32_t)shard + 1;
 }
 
 static uint32_t hash_text(const char *s) {
@@ -244,6 +246,11 @@ static void rewrite_line(int shard, int n, const char *line, FILE *out) {
                     fputs(q, out);
                     return;
                 }
+            } else {
+                fputs("updated ", out);
+                write_global_id(out, a, shard, n);
+                fputs(p, out);
+                return;
             }
         }
     }

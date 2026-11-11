@@ -166,6 +166,8 @@ static void test_storage(void) {
     check(strcmp(buf, "{\"name\": \"Ivan\", \"age\": 20}") == 0, "st: roundtrip first doc");
     r = storage_get(st, storage_id_from_ptr(p3), buf, sizeof(buf));
     check(r == 0 && strcmp(buf, "{\"name\": \"Oleg\", \"age\": 15}") == 0, "st: roundtrip second doc");
+    check(storage_id_from_ptr(p1) == 1 && storage_id_from_ptr(p3) == 2,
+          "st: ids are sequential");
     r = storage_get(st, 9999, buf, sizeof(buf));
     check(r == -1, "st: missing doc fails");
 
@@ -358,7 +360,7 @@ static void test_delete_update(void) {
     check(r.matched == 2 && r.used_index, "du: deleted hidden from index");
 
     doc_id nb = db_update(d, a, "{\"name\": \"Ivan\", \"age\": 30}", err, sizeof(err));
-    check(nb != 0 && nb != a, "du: update writes new version");
+    check(nb == a, "du: update keeps the same id");
     db_query(d, "age", ">", "28", false, false, &r);
     check(r.matched == 1 && r.used_index, "du: update visible through index");
     db_query(d, "age", "=", "20", false, false, &r);
@@ -711,16 +713,14 @@ static void test_vacuum_daemon(void) {
     db_create_index(d, "age");
 
     char err[128];
+    doc_id ids[20];
     for (int i = 0; i < 20; i++) {
         char json[96];
         snprintf(json, sizeof(json), "{\"name\": \"u%d\", \"age\": %d}", i, i);
-        db_insert(d, json, err, sizeof(err));
+        ids[i] = db_insert(d, json, err, sizeof(err));
     }
-    doc_ptr p;
-    p.page = 1;
-    p.slot = 0;
     for (int i = 0; i < 10; i++) {
-        db_delete(d, storage_id_from_ptr((doc_ptr){p.page, (uint16_t)i}));
+        db_delete(d, ids[i]);
     }
     uint32_t total_before = storage_doc_count(d->st);
     uint32_t live_before = db_live_count(d);
@@ -785,7 +785,7 @@ static void test_limits(void) {
     check(db_insert(d, "{\"name\": \"ro\", \"age\": 3}", err, sizeof(err)) == 0,
           "lim: read-only rejects insert");
     check(strstr(err, "read-only") != NULL, "lim: read-only error message");
-    check(db_delete(d, 65536) != 0, "lim: read-only rejects delete");
+    check(db_delete(d, 1) != 0, "lim: read-only rejects delete");
 
     query_result r;
     db_query_all(d, false, &r);
@@ -876,7 +876,7 @@ static void test_fulltext(void) {
 
     check(db_fts_terms(d) > 0, "fts: vocabulary populated");
 
-    doc_id first = 65536;
+    doc_id first = 1;
     check(db_delete(d, first) == 0, "fts: delete fox doc");
     check(db_search_text(d, "jumps", false, &r) == 0, "fts: search deleted word");
     check(r.matched == 0, "fts: deleted doc leaves index");
@@ -1060,11 +1060,12 @@ static void test_replication(void) {
 }
 
 static void test_shard_ids(void) {
-    check(shard_global_id(0, 0, 2) == 0, "shard: local 0 on 0");
-    check(shard_global_id(0, 1, 2) == 1, "shard: local 0 on 1");
-    check(shard_global_id(1, 0, 2) == 2, "shard: local 1 on 0");
-    check(shard_global_id(1, 1, 2) == 3, "shard: local 1 on 1");
-    for (uint32_t i = 0; i < 10; i++) {
+    check(shard_global_id(0, 0, 2) == 0, "shard: zero stays zero");
+    check(shard_global_id(1, 0, 2) == 1, "shard: local 1 on 0");
+    check(shard_global_id(1, 1, 2) == 2, "shard: local 1 on 1");
+    check(shard_global_id(2, 0, 2) == 3, "shard: local 2 on 0");
+    check(shard_global_id(2, 1, 2) == 4, "shard: local 2 on 1");
+    for (uint32_t i = 1; i <= 10; i++) {
         for (uint32_t s = 0; s < 2; s++) {
             uint32_t g = shard_global_id(i, (int)s, 2);
             check(shard_index_for_id(g, 2) == s, "shard: global id maps back");

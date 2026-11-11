@@ -18,12 +18,8 @@ char *cdb_trim(char *s) {
 doc_id parse_doc_id(const char *str) {
     if (!str || !*str) return 0;
     char *end = NULL;
-    unsigned long v = strtoul(str, &end, 10);
-    if (end && *end != '\0') return 0;
-    if (v < 65536) {
-        if (v == 0) v = 1;
-        return (doc_id)((1u << 16) | (v - 1));
-    }
+    unsigned long long v = strtoull(str, &end, 10);
+    if (!end || *end != '\0' || v == 0 || v > 0xFFFFFFFFull) return 0;
     return (doc_id)v;
 }
 
@@ -434,7 +430,9 @@ int execute_command(db **dp, char *cmd, FILE *out) {
             fprintf(out, "usage: delete <id>\n");
         } else {
             doc_id id = parse_doc_id(idstr);
-            if (db_delete(d, id) == 0) {
+            if (db_is_read_only(d)) {
+                fprintf(out, "database is read-only\n");
+            } else if (db_delete(d, id) == 0) {
                 autocommit_flush(d);
                 fprintf(out, "deleted %u\n", id);
             } else {
@@ -454,7 +452,8 @@ int execute_command(db **dp, char *cmd, FILE *out) {
             if (nid == 0) fprintf(out, "error: %s\n", err);
             else {
                 autocommit_flush(d);
-                fprintf(out, "updated %u -> %u\n", id, nid);
+                if (nid == id) fprintf(out, "updated %u\n", id);
+                else fprintf(out, "updated %u -> %u\n", id, nid);
             }
         }
     } else if (!strncmp(cmd, "insert", 6) && (cmd[6] == ' ' || cmd[6] == '\t')) {

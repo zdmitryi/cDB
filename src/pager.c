@@ -185,6 +185,7 @@ pager *pager_open(const char *path) {
         hdr.first_doc_page = INVALID_PAGE;
         hdr.last_doc_page = INVALID_PAGE;
         hdr.doc_count = 0;
+        hdr.next_doc_id = 1;
         for (int i = 0; i < CDB_MAX_INDEXES; i++) {
             hdr.indexes[i].field[0] = '\0';
             hdr.indexes[i].root = INVALID_PAGE;
@@ -195,6 +196,15 @@ pager *pager_open(const char *path) {
         page0_header hdr;
         memcpy(&hdr, p->base, sizeof(hdr));
         if (hdr.magic != CDB_MAGIC || hdr.page_size != PAGE_SIZE) goto fail;
+        if (hdr.version != CDB_VERSION) {
+            fprintf(stderr, "incompatible database format (version %u, expected %u)\n",
+                    hdr.version, CDB_VERSION);
+            goto fail;
+        }
+        if (hdr.next_doc_id == 0) {
+            hdr.next_doc_id = 1;
+            memcpy(p->base, &hdr, sizeof(hdr));
+        }
         if (hdr.used_pages == 0 || hdr.used_pages > p->page_count) {
             hdr.used_pages = 1;
             memcpy(p->base, &hdr, sizeof(hdr));

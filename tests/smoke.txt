@@ -6,8 +6,8 @@ find age > 10
 SELECT * FROM docs WHERE age > 10
 EXPLAIN SELECT * FROM docs WHERE age > 10 AND name = Ivan
 search world
-update 65537 {"name":"Oleg","age":31,"body":"new world"}
-delete 65538
+update 2 {"name":"Oleg","age":31,"body":"new world"}
+delete 3
 find all
 vacuum
 compress

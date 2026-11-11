@@ -382,6 +382,7 @@ struct repl_slave {
 static void slave_apply(repl_slave *rs, page_id id, const uint8_t *data) {
     if (rs->ext_lock) rs->ext_lock(rs->ext_ctx);
     bp_apply_page(rs->d->bp, id, data);
+    storage_invalidate(rs->d->st);
     rs->pages_applied++;
     if (rs->ext_unlock) rs->ext_unlock(rs->ext_ctx);
 }
