@@ -256,6 +256,16 @@ cdb> exit
 
 ---
 
+## Демонстрация
+
+Видеообзор проекта с разбором запуска, вставки документов, индексов, поиска и репликации:
+
+[![Демонстрация cDB](https://img.youtube.com/vi/PH3DxYQ3piw/0.jpg)](https://www.youtube.com/watch?v=PH3DxYQ3piw)
+
+Ссылка: <https://www.youtube.com/watch?v=PH3DxYQ3piw>
+
+---
+
 ## Команды CLI
 
 ### Запуск
