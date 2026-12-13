@@ -9,3 +9,4 @@ bin/
 cdb
 cdb_tests
 cdb_stress
+*.mp4
